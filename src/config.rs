@@ -234,15 +234,23 @@ mod bytesize_serde {
 impl Config {
     /// Load configuration from a file, or create default if file doesn't exist
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        if let Some(p) = path {
+        let config = if let Some(p) = path {
             if p.exists() {
                 let content = std::fs::read_to_string(p)?;
-                let config: Config = toml::from_str(&content)?;
-                return Ok(config);
+                toml::from_str(&content)?
+            } else {
+                Self::load_from_default_paths()?
             }
-        }
+        } else {
+            Self::load_from_default_paths()?
+        };
 
-        // Check default locations
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Try to load configuration from default paths, or return default config
+    fn load_from_default_paths() -> Result<Self> {
         let default_paths = [
             dirs::config_dir().map(|d| d.join("cas-build-cache/config.toml")),
             Some(PathBuf::from("/etc/cas-build-cache/config.toml")),
@@ -259,6 +267,65 @@ impl Config {
 
         // Return default config
         Ok(Config::default())
+    }
+
+    /// Validate configuration values
+    pub fn validate(&self) -> Result<()> {
+        use crate::error::Error;
+
+        // Validate eviction water marks are in valid range
+        if self.eviction.high_water_mark < 0.0 || self.eviction.high_water_mark > 1.0 {
+            return Err(Error::Config(format!(
+                "eviction.high_water_mark must be between 0.0 and 1.0, got {}",
+                self.eviction.high_water_mark
+            )));
+        }
+
+        if self.eviction.low_water_mark < 0.0 || self.eviction.low_water_mark > 1.0 {
+            return Err(Error::Config(format!(
+                "eviction.low_water_mark must be between 0.0 and 1.0, got {}",
+                self.eviction.low_water_mark
+            )));
+        }
+
+        // Validate high water mark is greater than low water mark
+        if self.eviction.high_water_mark <= self.eviction.low_water_mark {
+            return Err(Error::Config(format!(
+                "eviction.high_water_mark ({}) must be greater than eviction.low_water_mark ({})",
+                self.eviction.high_water_mark, self.eviction.low_water_mark
+            )));
+        }
+
+        // Validate CAS directory levels (1-3)
+        if self.storage.cas_directory_levels < 1 || self.storage.cas_directory_levels > 3 {
+            return Err(Error::Config(format!(
+                "storage.cas_directory_levels must be between 1 and 3, got {}",
+                self.storage.cas_directory_levels
+            )));
+        }
+
+        // Validate max_connections > 0
+        if self.server.max_connections == 0 {
+            return Err(Error::Config(
+                "server.max_connections must be greater than 0".to_string(),
+            ));
+        }
+
+        // Validate check_interval_seconds > 0
+        if self.eviction.check_interval_seconds == 0 {
+            return Err(Error::Config(
+                "eviction.check_interval_seconds must be greater than 0".to_string(),
+            ));
+        }
+
+        // Validate max_size > 0
+        if self.eviction.max_size.as_u64() == 0 {
+            return Err(Error::Config(
+                "eviction.max_size must be greater than 0".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Save configuration to a file
