@@ -16,8 +16,8 @@ use uuid::Uuid;
 pub struct SqliteCasStore {
     /// SQLite connection (protected by Mutex for thread safety)
     db: Arc<Mutex<Connection>>,
-    /// Export directory for write_to_disk operations
-    export_dir: PathBuf,
+    /// Export directory for write_to_disk operations (reserved for future use)
+    _export_dir: PathBuf,
     /// Whether to verify hashes on read
     verify_on_read: bool,
 }
@@ -96,7 +96,7 @@ impl SqliteCasStore {
 
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
-            export_dir,
+            _export_dir: export_dir,
             verify_on_read,
         })
     }
@@ -356,7 +356,7 @@ impl CasStore for SqliteCasStore {
 
         let deleted_blobs =
             db.execute("DELETE FROM cas_blobs WHERE id = ?", params![id.as_bytes()])?;
-        let deleted_refs = db.execute(
+        let _deleted_refs = db.execute(
             "DELETE FROM cas_references WHERE object_id = ?",
             params![id.as_bytes()],
         )?;

@@ -336,7 +336,7 @@ pub struct CacheStats {
 mod tests {
     use super::*;
     use crate::storage::memory::{MemoryCasStore, MemoryKvStore};
-    use crate::storage::{CasObject, CasStore, KvStore, KvValue};
+    use crate::storage::{CasStore, KvStore, KvValue};
     use bytesize::ByteSize;
     use std::collections::HashMap;
     use tempfile::TempDir;

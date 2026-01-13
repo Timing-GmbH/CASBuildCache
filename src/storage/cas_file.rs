@@ -19,8 +19,8 @@ use uuid::Uuid;
 pub struct FileCasStore {
     /// Base directory for CAS files
     base_dir: PathBuf,
-    /// Export directory for write_to_disk operations
-    export_dir: PathBuf,
+    /// Export directory for write_to_disk operations (reserved for future use)
+    _export_dir: PathBuf,
     /// Number of directory levels (1-3)
     levels: u8,
     /// Whether to verify hashes on read
@@ -74,7 +74,7 @@ impl FileCasStore {
 
         Ok(Self {
             base_dir,
-            export_dir,
+            _export_dir: export_dir,
             levels: levels.clamp(1, 3),
             verify_on_read,
             metadata_db: Arc::new(Mutex::new(conn)),

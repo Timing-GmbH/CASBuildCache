@@ -34,7 +34,7 @@ struct MemoryKvEntry {
 /// In-memory CAS store
 pub struct MemoryCasStore {
     entries: DashMap<CasId, MemoryCasEntry>,
-    export_dir: PathBuf,
+    _export_dir: PathBuf,
 }
 
 impl MemoryCasStore {
@@ -42,7 +42,7 @@ impl MemoryCasStore {
     pub fn new(export_dir: PathBuf) -> Self {
         Self {
             entries: DashMap::new(),
-            export_dir,
+            _export_dir: export_dir,
         }
     }
 }
