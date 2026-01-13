@@ -1,0 +1,33 @@
+# Build artifacts
+/target/
+
+# Cargo lock for binaries is fine to commit, but generated files shouldn't be
+# Uncomment below if you want to ignore Cargo.lock for library crates
+# Cargo.lock
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Test and coverage artifacts
+*.profraw
+*.profdata
+coverage/
+tarpaulin-report.html
+
+# Local configuration
+config.toml
+*.local.toml
+
+# Runtime files
+*.sock
+*.pid
+*.log
+
+# Temporary files
+/tmp/
+*.tmp
