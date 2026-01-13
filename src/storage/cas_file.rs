@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 /// File-based CAS storage with SQLite metadata tracking
@@ -171,9 +172,9 @@ impl FileCasStore {
         })
     }
 
-    /// Update metadata in the database
-    fn update_metadata(
-        &self,
+    /// Update metadata in the database (internal helper, called within spawn_blocking)
+    fn update_metadata_sync(
+        db: &Connection,
         id: &CasId,
         size: u64,
         is_object: bool,
@@ -181,7 +182,6 @@ impl FileCasStore {
         file_path: &Path,
         tag: Option<&str>,
     ) -> Result<PutResult> {
-        let db = self.metadata_db.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
 
         // Check if entry already exists
@@ -226,15 +226,34 @@ impl CasStore for FileCasStore {
     async fn save_blob(&self, data: &[u8], tag: Option<&str>) -> Result<(CasId, PutResult)> {
         let id = hash_blob(data);
         let path = self.get_path(&id, false);
+        let data_len = data.len() as u64;
+        let tag_owned = tag.map(|t| t.to_string());
 
         // Check if already exists
         if path.exists() {
-            let result = self.update_metadata(&id, data.len() as u64, false, 0, &path, tag)?;
+            let db = self.metadata_db.clone();
+            let id_clone = id.clone();
+            let path_clone = path.clone();
+            let result = spawn_blocking(move || {
+                let db = db.lock().unwrap();
+                Self::update_metadata_sync(&db, &id_clone, data_len, false, 0, &path_clone, tag_owned.as_deref())
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
             return Ok((id, result));
         }
 
         self.atomic_write(&path, data).await?;
-        let result = self.update_metadata(&id, data.len() as u64, false, 0, &path, tag)?;
+
+        let db = self.metadata_db.clone();
+        let id_clone = id.clone();
+        let path_clone = path.clone();
+        let result = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            Self::update_metadata_sync(&db, &id_clone, data_len, false, 0, &path_clone, tag_owned.as_deref())
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         Ok((id, result))
     }
@@ -260,18 +279,28 @@ impl CasStore for FileCasStore {
         if self.verify_on_read && !verify_blob(&data, id) {
             // Corruption detected, delete and return not found
             let _ = tokio::fs::remove_file(&path).await;
-            let db = self.metadata_db.lock().unwrap();
-            let _ = db.execute("DELETE FROM cas_entries WHERE id = ?", params![id.as_bytes()]);
+            let db = self.metadata_db.clone();
+            let id_bytes = id.as_bytes().to_vec();
+            let _ = spawn_blocking(move || {
+                let db = db.lock().unwrap();
+                db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
+            })
+            .await;
             return Ok(None);
         }
 
         // Update last accessed time
-        let db = self.metadata_db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
-        let _ = db.execute(
-            "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-            params![now, id.as_bytes()],
-        );
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let _ = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
+                params![now, id_bytes],
+            )
+        })
+        .await;
 
         Ok(Some(data))
     }
@@ -297,31 +326,36 @@ impl CasStore for FileCasStore {
         let refs: Vec<CasId> = object.references.clone();
         let id = hash_object(&object.data, &refs);
         let path = self.get_path(&id, true);
+        let data_len = object.data.len() as u64;
+        let num_refs = object.references.len();
+        let tag_owned = tag.map(|t| t.to_string());
 
         // Check if already exists
         if path.exists() {
-            let result = self.update_metadata(
-                &id,
-                object.data.len() as u64,
-                true,
-                object.references.len(),
-                &path,
-                tag,
-            )?;
+            let db = self.metadata_db.clone();
+            let id_clone = id.clone();
+            let path_clone = path.clone();
+            let result = spawn_blocking(move || {
+                let db = db.lock().unwrap();
+                Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
             return Ok((id, result));
         }
 
         let serialized = Self::serialize_object(object);
         self.atomic_write(&path, &serialized).await?;
 
-        let result = self.update_metadata(
-            &id,
-            object.data.len() as u64,
-            true,
-            object.references.len(),
-            &path,
-            tag,
-        )?;
+        let db = self.metadata_db.clone();
+        let id_clone = id.clone();
+        let path_clone = path.clone();
+        let result = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         Ok((id, result))
     }
@@ -353,18 +387,28 @@ impl CasStore for FileCasStore {
         if self.verify_on_read && !verify_object(&object.data, &object.references, id) {
             // Corruption detected, delete and return not found
             let _ = tokio::fs::remove_file(&path).await;
-            let db = self.metadata_db.lock().unwrap();
-            let _ = db.execute("DELETE FROM cas_entries WHERE id = ?", params![id.as_bytes()]);
+            let db = self.metadata_db.clone();
+            let id_bytes = id.as_bytes().to_vec();
+            let _ = spawn_blocking(move || {
+                let db = db.lock().unwrap();
+                db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
+            })
+            .await;
             return Ok(None);
         }
 
         // Update last accessed time
-        let db = self.metadata_db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
-        let _ = db.execute(
-            "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-            params![now, id.as_bytes()],
-        );
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let _ = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
+                params![now, id_bytes],
+            )
+        })
+        .await;
 
         Ok(Some(object))
     }
@@ -388,15 +432,20 @@ impl CasStore for FileCasStore {
 
     async fn exists(&self, id: &CasId) -> Result<bool> {
         // First check the database
-        let db = self.metadata_db.lock().unwrap();
-        let exists: bool = db
-            .query_row(
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let exists: bool = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.query_row(
                 "SELECT 1 FROM cas_entries WHERE id = ?",
-                params![id.as_bytes()],
+                params![id_bytes],
                 |_| Ok(true),
             )
-            .optional()?
-            .unwrap_or(false);
+            .optional()
+            .map(|opt| opt.unwrap_or(false))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         if !exists {
             return Ok(false);
@@ -424,20 +473,28 @@ impl CasStore for FileCasStore {
             deleted = true;
         }
 
-        let db = self.metadata_db.lock().unwrap();
-        db.execute("DELETE FROM cas_entries WHERE id = ?", params![id.as_bytes()])?;
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         Ok(deleted)
     }
 
     async fn get_metadata(&self, id: &CasId) -> Result<Option<CasEntryMetadata>> {
-        let db = self.metadata_db.lock().unwrap();
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
 
-        let result = db
-            .query_row(
+        let result = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.query_row(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE id = ?",
-                params![id.as_bytes()],
+                params![id_bytes],
                 |row| {
                     let id_bytes: Vec<u8> = row.get(0)?;
                     Ok((
@@ -451,7 +508,10 @@ impl CasStore for FileCasStore {
                     ))
                 },
             )
-            .optional()?;
+            .optional()
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         match result {
             Some((id_bytes, size, is_object, num_references, created_at, last_accessed, tag)) => {
@@ -475,12 +535,14 @@ impl CasStore for FileCasStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CasEntryMetadata>> {
-        let entries = {
-            let db = self.metadata_db.lock().unwrap();
+        let db = self.metadata_db.clone();
+        let tag_owned = tag.map(|t| t.to_string());
 
+        let entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
             let mut entries = Vec::new();
 
-            if let Some(t) = tag {
+            if let Some(t) = tag_owned.as_deref() {
                 let mut stmt = db.prepare(
                     "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                      FROM cas_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
@@ -517,8 +579,10 @@ impl CasStore for FileCasStore {
                     ));
                 }
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut result = Vec::new();
         for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
@@ -537,8 +601,10 @@ impl CasStore for FileCasStore {
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<CasEntryMetadata>> {
-        let entries = {
-            let db = self.metadata_db.lock().unwrap();
+        let db = self.metadata_db.clone();
+
+        let entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
             let mut stmt = db.prepare(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries ORDER BY last_accessed ASC LIMIT ?",
@@ -557,8 +623,10 @@ impl CasStore for FileCasStore {
                     row.get::<_, Option<String>>(6)?,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut result = Vec::new();
         for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
@@ -577,8 +645,10 @@ impl CasStore for FileCasStore {
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<CasEntryMetadata>> {
-        let entries = {
-            let db = self.metadata_db.lock().unwrap();
+        let db = self.metadata_db.clone();
+
+        let entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
             let mut stmt = db.prepare(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
@@ -598,8 +668,10 @@ impl CasStore for FileCasStore {
                     row.get::<_, Option<String>>(6)?,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut result = Vec::new();
         for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
@@ -619,18 +691,23 @@ impl CasStore for FileCasStore {
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
         // First get all files to delete
-        let paths = {
-            let db = self.metadata_db.lock().unwrap();
+        let db = self.metadata_db.clone();
+        let tag_owned = tag.to_string();
+
+        let paths = spawn_blocking(move || {
+            let db = db.lock().unwrap();
             let mut stmt = db.prepare("SELECT file_path FROM cas_entries WHERE tag = ?")?;
-            let mut rows = stmt.query(params![tag])?;
+            let mut rows = stmt.query(params![tag_owned])?;
             let mut paths = Vec::new();
             while let Some(row) = rows.next()? {
                 if let Ok(path) = row.get::<_, String>(0) {
                     paths.push(path);
                 }
             }
-            paths
-        };
+            Ok::<_, Error>(paths)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         // Delete files
         for path in &paths {
@@ -638,34 +715,55 @@ impl CasStore for FileCasStore {
         }
 
         // Delete from database
-        let db = self.metadata_db.lock().unwrap();
-        let count = db.execute("DELETE FROM cas_entries WHERE tag = ?", params![tag])?;
+        let db = self.metadata_db.clone();
+        let tag_owned = tag.to_string();
+        let count = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.execute("DELETE FROM cas_entries WHERE tag = ?", params![tag_owned])
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         Ok(count)
     }
 
     async fn total_size(&self) -> Result<u64> {
-        let db = self.metadata_db.lock().unwrap();
-        let size: i64 = db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_entries", [], |row| {
-            row.get(0)
-        })?;
+        let db = self.metadata_db.clone();
+        let size: i64 = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_entries", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
         Ok(size as u64)
     }
 
     async fn count(&self) -> Result<u64> {
-        let db = self.metadata_db.lock().unwrap();
-        let count: i64 =
-            db.query_row("SELECT COUNT(*) FROM cas_entries", [], |row| row.get(0))?;
+        let db = self.metadata_db.clone();
+        let count: i64 = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            db.query_row("SELECT COUNT(*) FROM cas_entries", [], |row| row.get(0))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
         Ok(count as u64)
     }
 
     async fn touch(&self, id: &CasId) -> Result<()> {
-        let db = self.metadata_db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
-        db.execute(
-            "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-            params![now, id.as_bytes()],
-        )?;
+        let db = self.metadata_db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
+                params![now, id_bytes],
+            )
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
         Ok(())
     }
 }

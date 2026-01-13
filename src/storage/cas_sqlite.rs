@@ -3,13 +3,14 @@
 //! Stores all CAS data directly in a SQLite database.
 //! Good for smaller caches or when you want everything in one place.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId};
 use crate::storage::{CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 /// SQLite-based CAS storage
@@ -106,33 +107,44 @@ impl SqliteCasStore {
 impl CasStore for SqliteCasStore {
     async fn save_blob(&self, data: &[u8], tag: Option<&str>) -> Result<(CasId, PutResult)> {
         let id = hash_blob(data);
-        let db = self.db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let data_owned = data.to_vec();
+        let tag_owned = tag.map(|t| t.to_string());
 
-        // Check if already exists
-        let existing: Option<i64> = db
-            .query_row(
-                "SELECT created_at FROM cas_blobs WHERE id = ?",
-                params![id.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let result = spawn_blocking(move || -> Result<PutResult> {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
 
-        if existing.is_some() {
+            // Check if already exists
+            let existing: Option<i64> = db
+                .query_row(
+                    "SELECT created_at FROM cas_blobs WHERE id = ?",
+                    params![&id_bytes],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if existing.is_some() {
+                db.execute(
+                    "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
+                    params![now, &id_bytes],
+                )?;
+                return Ok(PutResult::AlreadyExists);
+            }
+
             db.execute(
-                "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
-                params![now, id.as_bytes()],
+                "INSERT INTO cas_blobs (id, data, size, created_at, last_accessed, tag)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![&id_bytes, &data_owned, data_owned.len() as i64, now, now, tag_owned],
             )?;
-            return Ok((id, PutResult::AlreadyExists));
-        }
 
-        db.execute(
-            "INSERT INTO cas_blobs (id, data, size, created_at, last_accessed, tag)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            params![id.as_bytes(), data, data.len() as i64, now, now, tag],
-        )?;
+            Ok(PutResult::Created)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        Ok((id, PutResult::Created))
+        Ok((id, result))
     }
 
     async fn save_blob_from_file(
@@ -145,35 +157,44 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn load_blob(&self, id: &CasId) -> Result<Option<Vec<u8>>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let id_clone = id.clone();
+        let verify_on_read = self.verify_on_read;
 
-        let result: Option<Vec<u8>> = db
-            .query_row(
-                "SELECT data FROM cas_blobs WHERE id = ?",
-                params![id.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        if let Some(data) = result {
-            if self.verify_on_read && !verify_blob(&data, id) {
-                db.execute(
-                    "DELETE FROM cas_blobs WHERE id = ?",
-                    params![id.as_bytes()],
-                )?;
-                return Ok(None);
+            let result: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT data FROM cas_blobs WHERE id = ?",
+                    params![&id_bytes],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(data) = result {
+                if verify_on_read && !verify_blob(&data, &id_clone) {
+                    db.execute(
+                        "DELETE FROM cas_blobs WHERE id = ?",
+                        params![&id_bytes],
+                    )?;
+                    return Ok(None);
+                }
+
+                let now = chrono::Utc::now().timestamp();
+                let _ = db.execute(
+                    "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
+                    params![now, &id_bytes],
+                );
+
+                return Ok(Some(data));
             }
 
-            let now = chrono::Utc::now().timestamp();
-            let _ = db.execute(
-                "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
-                params![now, id.as_bytes()],
-            );
-
-            return Ok(Some(data));
-        }
-
-        Ok(None)
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn load_blob_to_file(
@@ -195,49 +216,61 @@ impl CasStore for SqliteCasStore {
 
     async fn put_object(&self, object: &CasObject, tag: Option<&str>) -> Result<(CasId, PutResult)> {
         let id = hash_object(&object.data, &object.references);
-        let db = self.db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let data_owned = object.data.clone();
+        let refs_owned: Vec<Vec<u8>> = object.references.iter().map(|r| r.as_bytes().to_vec()).collect();
+        let tag_owned = tag.map(|t| t.to_string());
 
-        // Check if already exists
-        let existing: Option<i64> = db
-            .query_row(
-                "SELECT created_at FROM cas_objects WHERE id = ?",
-                params![id.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let result = spawn_blocking(move || -> Result<PutResult> {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
 
-        if existing.is_some() {
+            // Check if already exists
+            let existing: Option<i64> = db
+                .query_row(
+                    "SELECT created_at FROM cas_objects WHERE id = ?",
+                    params![&id_bytes],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if existing.is_some() {
+                db.execute(
+                    "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
+                    params![now, &id_bytes],
+                )?;
+                return Ok(PutResult::AlreadyExists);
+            }
+
+            // Insert object
             db.execute(
-                "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
-                params![now, id.as_bytes()],
+                "INSERT INTO cas_objects (id, data, size, created_at, last_accessed, tag)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![
+                    &id_bytes,
+                    &data_owned,
+                    data_owned.len() as i64,
+                    now,
+                    now,
+                    tag_owned
+                ],
             )?;
-            return Ok((id, PutResult::AlreadyExists));
-        }
 
-        // Insert object
-        db.execute(
-            "INSERT INTO cas_objects (id, data, size, created_at, last_accessed, tag)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            params![
-                id.as_bytes(),
-                object.data.as_slice(),
-                object.data.len() as i64,
-                now,
-                now,
-                tag
-            ],
-        )?;
+            // Insert references
+            for (i, ref_bytes) in refs_owned.iter().enumerate() {
+                db.execute(
+                    "INSERT INTO cas_references (object_id, ref_id, ref_order) VALUES (?, ?, ?)",
+                    params![&id_bytes, ref_bytes, i as i64],
+                )?;
+            }
 
-        // Insert references
-        for (i, ref_id) in object.references.iter().enumerate() {
-            db.execute(
-                "INSERT INTO cas_references (object_id, ref_id, ref_order) VALUES (?, ?, ?)",
-                params![id.as_bytes(), ref_id.as_bytes(), i as i64],
-            )?;
-        }
+            Ok(PutResult::Created)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        Ok((id, PutResult::Created))
+        Ok((id, result))
     }
 
     async fn put_object_from_file(
@@ -255,54 +288,63 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn get_object(&self, id: &CasId) -> Result<Option<CasObject>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let id_clone = id.clone();
+        let verify_on_read = self.verify_on_read;
 
-        let data: Option<Vec<u8>> = db
-            .query_row(
-                "SELECT data FROM cas_objects WHERE id = ?",
-                params![id.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        if let Some(data) = data {
-            // Get references
-            let mut stmt =
-                db.prepare("SELECT ref_id FROM cas_references WHERE object_id = ? ORDER BY ref_order")?;
-            let mut rows = stmt.query(params![id.as_bytes()])?;
-            let mut refs = Vec::new();
-            while let Some(row) = rows.next()? {
-                let ref_bytes: Vec<u8> = row.get(0)?;
-                if let Ok(ref_id) = CasId::from_bytes(&ref_bytes) {
-                    refs.push(ref_id);
+            let data: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT data FROM cas_objects WHERE id = ?",
+                    params![&id_bytes],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(data) = data {
+                // Get references
+                let mut stmt =
+                    db.prepare("SELECT ref_id FROM cas_references WHERE object_id = ? ORDER BY ref_order")?;
+                let mut rows = stmt.query(params![&id_bytes])?;
+                let mut refs = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let ref_bytes: Vec<u8> = row.get(0)?;
+                    if let Ok(ref_id) = CasId::from_bytes(&ref_bytes) {
+                        refs.push(ref_id);
+                    }
                 }
+
+                if verify_on_read && !verify_object(&data, &refs, &id_clone) {
+                    db.execute(
+                        "DELETE FROM cas_objects WHERE id = ?",
+                        params![&id_bytes],
+                    )?;
+                    db.execute(
+                        "DELETE FROM cas_references WHERE object_id = ?",
+                        params![&id_bytes],
+                    )?;
+                    return Ok(None);
+                }
+
+                let now = chrono::Utc::now().timestamp();
+                let _ = db.execute(
+                    "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
+                    params![now, &id_bytes],
+                );
+
+                return Ok(Some(CasObject {
+                    data,
+                    references: refs,
+                }));
             }
 
-            if self.verify_on_read && !verify_object(&data, &refs, id) {
-                db.execute(
-                    "DELETE FROM cas_objects WHERE id = ?",
-                    params![id.as_bytes()],
-                )?;
-                db.execute(
-                    "DELETE FROM cas_references WHERE object_id = ?",
-                    params![id.as_bytes()],
-                )?;
-                return Ok(None);
-            }
-
-            let now = chrono::Utc::now().timestamp();
-            let _ = db.execute(
-                "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
-                params![now, id.as_bytes()],
-            );
-
-            return Ok(Some(CasObject {
-                data,
-                references: refs,
-            }));
-        }
-
-        Ok(None)
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn get_object_to_file(
@@ -323,115 +365,137 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn exists(&self, id: &CasId) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
 
-        // Check both tables
-        let in_blobs: bool = db
-            .query_row(
-                "SELECT 1 FROM cas_blobs WHERE id = ?",
-                params![id.as_bytes()],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        if in_blobs {
-            return Ok(true);
-        }
+            // Check both tables
+            let in_blobs: bool = db
+                .query_row(
+                    "SELECT 1 FROM cas_blobs WHERE id = ?",
+                    params![&id_bytes],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
 
-        let in_objects: bool = db
-            .query_row(
-                "SELECT 1 FROM cas_objects WHERE id = ?",
-                params![id.as_bytes()],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
+            if in_blobs {
+                return Ok(true);
+            }
 
-        Ok(in_objects)
+            let in_objects: bool = db
+                .query_row(
+                    "SELECT 1 FROM cas_objects WHERE id = ?",
+                    params![&id_bytes],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            Ok(in_objects)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn delete(&self, id: &CasId) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
 
-        let deleted_blobs =
-            db.execute("DELETE FROM cas_blobs WHERE id = ?", params![id.as_bytes()])?;
-        let _deleted_refs = db.execute(
-            "DELETE FROM cas_references WHERE object_id = ?",
-            params![id.as_bytes()],
-        )?;
-        let deleted_objects =
-            db.execute("DELETE FROM cas_objects WHERE id = ?", params![id.as_bytes()])?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        Ok(deleted_blobs > 0 || deleted_objects > 0)
+            let deleted_blobs =
+                db.execute("DELETE FROM cas_blobs WHERE id = ?", params![&id_bytes])?;
+            let _deleted_refs = db.execute(
+                "DELETE FROM cas_references WHERE object_id = ?",
+                params![&id_bytes],
+            )?;
+            let deleted_objects =
+                db.execute("DELETE FROM cas_objects WHERE id = ?", params![&id_bytes])?;
+
+            Ok(deleted_blobs > 0 || deleted_objects > 0)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn get_metadata(&self, id: &CasId) -> Result<Option<CasEntryMetadata>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
+        let id_clone = id.clone();
 
-        // Try blobs first
-        let blob_result = db
-            .query_row(
-                "SELECT size, created_at, last_accessed, tag FROM cas_blobs WHERE id = ?",
-                params![id.as_bytes()],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u64,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        if let Some((size, created_at, last_accessed, tag)) = blob_result {
-            return Ok(Some(CasEntryMetadata {
-                id: id.clone(),
-                size,
-                is_object: false,
-                num_references: 0,
-                created_at,
-                last_accessed,
-                tag,
-            }));
-        }
+            // Try blobs first
+            let blob_result = db
+                .query_row(
+                    "SELECT size, created_at, last_accessed, tag FROM cas_blobs WHERE id = ?",
+                    params![&id_bytes],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)? as u64,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
 
-        // Try objects
-        let obj_result = db
-            .query_row(
-                "SELECT size, created_at, last_accessed, tag FROM cas_objects WHERE id = ?",
-                params![id.as_bytes()],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u64,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+            if let Some((size, created_at, last_accessed, tag)) = blob_result {
+                return Ok(Some(CasEntryMetadata {
+                    id: id_clone,
+                    size,
+                    is_object: false,
+                    num_references: 0,
+                    created_at,
+                    last_accessed,
+                    tag,
+                }));
+            }
 
-        if let Some((size, created_at, last_accessed, tag)) = obj_result {
-            let num_refs: i64 = db.query_row(
-                "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
-                params![id.as_bytes()],
-                |row| row.get(0),
-            )?;
+            // Try objects
+            let obj_result = db
+                .query_row(
+                    "SELECT size, created_at, last_accessed, tag FROM cas_objects WHERE id = ?",
+                    params![&id_bytes],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)? as u64,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
 
-            return Ok(Some(CasEntryMetadata {
-                id: id.clone(),
-                size,
-                is_object: true,
-                num_references: num_refs as usize,
-                created_at,
-                last_accessed,
-                tag,
-            }));
-        }
+            if let Some((size, created_at, last_accessed, tag)) = obj_result {
+                let num_refs: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
+                    params![&id_bytes],
+                    |row| row.get(0),
+                )?;
 
-        Ok(None)
+                return Ok(Some(CasEntryMetadata {
+                    id: id_clone,
+                    size,
+                    is_object: true,
+                    num_references: num_refs as usize,
+                    created_at,
+                    last_accessed,
+                    tag,
+                }));
+            }
+
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn list(
@@ -440,18 +504,22 @@ impl CasStore for SqliteCasStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CasEntryMetadata>> {
-        let (blob_entries, object_entries) = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let tag_owned = tag.map(|t| t.to_string());
+
+        // Collect all data in one spawn_blocking call including num_refs for objects
+        let all_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
             // Query blobs
-            let blob_query = if tag.is_some() {
+            let blob_query = if tag_owned.is_some() {
                 "SELECT id, size, created_at, last_accessed, tag FROM cas_blobs WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
             } else {
                 "SELECT id, size, created_at, last_accessed, tag FROM cas_blobs ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
             };
 
             let mut stmt = db.prepare(blob_query)?;
-            let mut rows = if let Some(t) = tag {
+            let mut rows = if let Some(ref t) = tag_owned {
                 stmt.query(params![t, limit as i64, offset as i64])?
             } else {
                 stmt.query(params![limit as i64, offset as i64])?
@@ -475,14 +543,14 @@ impl CasStore for SqliteCasStore {
             let mut object_entries = Vec::new();
             if blob_entries.len() < limit {
                 let remaining = limit - blob_entries.len();
-                let obj_query = if tag.is_some() {
+                let obj_query = if tag_owned.is_some() {
                     "SELECT id, size, created_at, last_accessed, tag FROM cas_objects WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
                 } else {
                     "SELECT id, size, created_at, last_accessed, tag FROM cas_objects ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
                 };
 
                 let mut stmt = db.prepare(obj_query)?;
-                let mut rows = if let Some(t) = tag {
+                let mut rows = if let Some(ref t) = tag_owned {
                     stmt.query(params![t, remaining as i64, 0i64])?
                 } else {
                     stmt.query(params![remaining as i64, 0i64])?
@@ -490,19 +558,29 @@ impl CasStore for SqliteCasStore {
 
                 while let Some(row) = rows.next()? {
                     let id_bytes: Vec<u8> = row.get(0)?;
+                    // Get num_refs for this object
+                    let num_refs: i64 = db.query_row(
+                        "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
+                        params![&id_bytes],
+                        |row| row.get(0),
+                    )?;
                     object_entries.push((
                         id_bytes,
                         row.get::<_, i64>(1)? as u64,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, Option<String>>(4)?,
+                        num_refs as usize,
                     ));
                 }
             }
 
-            (blob_entries, object_entries)
-        };
+            Ok::<_, Error>((blob_entries, object_entries))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
+        let (blob_entries, object_entries) = all_entries;
         let mut entries = Vec::new();
 
         for (id_bytes, size, created_at, last_accessed, tag) in blob_entries {
@@ -517,23 +595,12 @@ impl CasStore for SqliteCasStore {
             });
         }
 
-        for (id_bytes, size, created_at, last_accessed, tag) in object_entries {
-            let id = CasId::from_bytes(&id_bytes)?;
-
-            let num_refs = {
-                let db = self.db.lock().unwrap();
-                db.query_row(
-                    "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
-                    params![id.as_bytes()],
-                    |row| row.get::<_, i64>(0),
-                )?
-            };
-
+        for (id_bytes, size, created_at, last_accessed, tag, num_refs) in object_entries {
             entries.push(CasEntryMetadata {
-                id,
+                id: CasId::from_bytes(&id_bytes)?,
                 size,
                 is_object: true,
-                num_references: num_refs as usize,
+                num_references: num_refs,
                 created_at,
                 last_accessed,
                 tag,
@@ -544,8 +611,10 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<CasEntryMetadata>> {
-        let raw_entries = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+
+        let raw_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
             // Use UNION to get both blobs and objects sorted by last_accessed
             let query = "SELECT id, size, 0 as is_object, created_at, last_accessed, tag FROM cas_blobs
@@ -558,36 +627,39 @@ impl CasStore for SqliteCasStore {
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
                 let id_bytes: Vec<u8> = row.get(0)?;
+                let is_object = row.get::<_, i32>(2)? != 0;
+
+                // Get num_refs for objects
+                let num_refs = if is_object {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
+                        params![&id_bytes],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0) as usize
+                } else {
+                    0
+                };
+
                 entries.push((
                     id_bytes,
                     row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i32>(2)? != 0,
+                    is_object,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    num_refs,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut entries = Vec::new();
-        for (id_bytes, size, is_object, created_at, last_accessed, tag) in raw_entries {
-            let id = CasId::from_bytes(&id_bytes)?;
-
-            let num_refs = if is_object {
-                let db = self.db.lock().unwrap();
-                db.query_row(
-                    "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
-                    params![id.as_bytes()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0) as usize
-            } else {
-                0
-            };
-
+        for (id_bytes, size, is_object, created_at, last_accessed, tag, num_refs) in raw_entries {
             entries.push(CasEntryMetadata {
-                id,
+                id: CasId::from_bytes(&id_bytes)?,
                 size,
                 is_object,
                 num_references: num_refs,
@@ -601,8 +673,10 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<CasEntryMetadata>> {
-        let raw_entries = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+
+        let raw_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
             let query = "SELECT id, size, 0 as is_object, created_at, last_accessed, tag FROM cas_blobs WHERE last_accessed < ?
                          UNION ALL
@@ -614,36 +688,39 @@ impl CasStore for SqliteCasStore {
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
                 let id_bytes: Vec<u8> = row.get(0)?;
+                let is_object = row.get::<_, i32>(2)? != 0;
+
+                // Get num_refs for objects
+                let num_refs = if is_object {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
+                        params![&id_bytes],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0) as usize
+                } else {
+                    0
+                };
+
                 entries.push((
                     id_bytes,
                     row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i32>(2)? != 0,
+                    is_object,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    num_refs,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut entries = Vec::new();
-        for (id_bytes, size, is_object, created_at, last_accessed, tag) in raw_entries {
-            let id = CasId::from_bytes(&id_bytes)?;
-
-            let num_refs = if is_object {
-                let db = self.db.lock().unwrap();
-                db.query_row(
-                    "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
-                    params![id.as_bytes()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0) as usize
-            } else {
-                0
-            };
-
+        for (id_bytes, size, is_object, created_at, last_accessed, tag, num_refs) in raw_entries {
             entries.push(CasEntryMetadata {
-                id,
+                id: CasId::from_bytes(&id_bytes)?,
                 size,
                 is_object,
                 num_references: num_refs,
@@ -657,63 +734,89 @@ impl CasStore for SqliteCasStore {
     }
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let tag_owned = tag.to_string();
 
-        // Delete references first (for objects being deleted)
-        db.execute(
-            "DELETE FROM cas_references WHERE object_id IN (SELECT id FROM cas_objects WHERE tag = ?)",
-            params![tag],
-        )?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        let deleted_blobs =
-            db.execute("DELETE FROM cas_blobs WHERE tag = ?", params![tag])?;
-        let deleted_objects =
-            db.execute("DELETE FROM cas_objects WHERE tag = ?", params![tag])?;
+            // Delete references first (for objects being deleted)
+            db.execute(
+                "DELETE FROM cas_references WHERE object_id IN (SELECT id FROM cas_objects WHERE tag = ?)",
+                params![&tag_owned],
+            )?;
 
-        Ok(deleted_blobs + deleted_objects)
+            let deleted_blobs =
+                db.execute("DELETE FROM cas_blobs WHERE tag = ?", params![&tag_owned])?;
+            let deleted_objects =
+                db.execute("DELETE FROM cas_objects WHERE tag = ?", params![&tag_owned])?;
+
+            Ok(deleted_blobs + deleted_objects)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn total_size(&self) -> Result<u64> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
 
-        let blob_size: i64 =
-            db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_blobs", [], |row| {
-                row.get(0)
-            })?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        let obj_size: i64 =
-            db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_objects", [], |row| {
-                row.get(0)
-            })?;
+            let blob_size: i64 =
+                db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_blobs", [], |row| {
+                    row.get(0)
+                })?;
 
-        Ok((blob_size + obj_size) as u64)
+            let obj_size: i64 =
+                db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_objects", [], |row| {
+                    row.get(0)
+                })?;
+
+            Ok((blob_size + obj_size) as u64)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn count(&self) -> Result<u64> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
 
-        let blob_count: i64 =
-            db.query_row("SELECT COUNT(*) FROM cas_blobs", [], |row| row.get(0))?;
-        let obj_count: i64 =
-            db.query_row("SELECT COUNT(*) FROM cas_objects", [], |row| row.get(0))?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        Ok((blob_count + obj_count) as u64)
+            let blob_count: i64 =
+                db.query_row("SELECT COUNT(*) FROM cas_blobs", [], |row| row.get(0))?;
+            let obj_count: i64 =
+                db.query_row("SELECT COUNT(*) FROM cas_objects", [], |row| row.get(0))?;
+
+            Ok((blob_count + obj_count) as u64)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn touch(&self, id: &CasId) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let db = self.db.clone();
+        let id_bytes = id.as_bytes().to_vec();
 
-        db.execute(
-            "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
-            params![now, id.as_bytes()],
-        )?;
-        db.execute(
-            "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
-            params![now, id.as_bytes()],
-        )?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
 
-        Ok(())
+            db.execute(
+                "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
+                params![now, &id_bytes],
+            )?;
+            db.execute(
+                "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
+                params![now, &id_bytes],
+            )?;
+
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 }
 

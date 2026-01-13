@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::task::spawn_blocking;
 
 /// SQLite-based Key-Value store
 pub struct SqliteKvStore {
@@ -142,117 +143,156 @@ impl SqliteKvStore {
 #[async_trait]
 impl KvStore for SqliteKvStore {
     async fn get(&self, key: &[u8]) -> Result<Option<KvValue>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
 
-        let result: Option<Vec<u8>> = db
-            .query_row(
-                "SELECT value FROM kv_entries WHERE key = ?",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let result = spawn_blocking(move || -> Result<Option<KvValue>> {
+            let db = db.lock().unwrap();
 
-        if let Some(data) = result {
-            // Update last accessed time
-            let now = chrono::Utc::now().timestamp();
-            let _ = db.execute(
-                "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
-                params![now, key],
-            );
+            let result: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT value FROM kv_entries WHERE key = ?",
+                    params![&key_owned],
+                    |row| row.get(0),
+                )
+                .optional()?;
 
-            return Ok(Some(Self::deserialize_value(&data)?));
-        }
+            if let Some(data) = result {
+                // Update last accessed time
+                let now = chrono::Utc::now().timestamp();
+                let _ = db.execute(
+                    "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
+                    params![now, &key_owned],
+                );
 
-        Ok(None)
+                return Ok(Some(Self::deserialize_value(&data)?));
+            }
+
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
+
+        Ok(result)
     }
 
     async fn put(&self, key: &[u8], value: &KvValue, tag: Option<&str>) -> Result<PutResult> {
-        let db = self.db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
         let serialized = Self::serialize_value(value)?;
+        let tag_owned = tag.map(|t| t.to_string());
+        let strict_mode = self.strict_mode;
 
-        // Check if entry already exists
-        let existing: Option<Vec<u8>> = db
-            .query_row(
-                "SELECT value FROM kv_entries WHERE key = ?",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
 
-        if let Some(existing_data) = existing {
-            // In strict mode, reject different values for same key
-            if self.strict_mode && existing_data != serialized {
-                return Err(Error::KeyConflict);
+            // Check if entry already exists
+            let existing: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT value FROM kv_entries WHERE key = ?",
+                    params![&key_owned],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(existing_data) = existing {
+                // In strict mode, reject different values for same key
+                if strict_mode && existing_data != serialized {
+                    return Err(Error::KeyConflict);
+                }
+
+                // Update last accessed time (lenient mode: keep original value)
+                db.execute(
+                    "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
+                    params![now, &key_owned],
+                )?;
+
+                return Ok(PutResult::AlreadyExists);
             }
 
-            // Update last accessed time (lenient mode: keep original value)
+            // Insert new entry
             db.execute(
-                "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
-                params![now, key],
+                "INSERT INTO kv_entries (key, value, size, created_at, last_accessed, tag)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![&key_owned, &serialized, serialized.len() as i64, now, now, tag_owned],
             )?;
 
-            return Ok(PutResult::AlreadyExists);
-        }
-
-        // Insert new entry
-        db.execute(
-            "INSERT INTO kv_entries (key, value, size, created_at, last_accessed, tag)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            params![key, serialized.as_slice(), serialized.len() as i64, now, now, tag],
-        )?;
-
-        Ok(PutResult::Created)
+            Ok(PutResult::Created)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn delete(&self, key: &[u8]) -> Result<bool> {
-        let db = self.db.lock().unwrap();
-        let deleted = db.execute("DELETE FROM kv_entries WHERE key = ?", params![key])?;
-        Ok(deleted > 0)
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let deleted = db.execute("DELETE FROM kv_entries WHERE key = ?", params![&key_owned])?;
+            Ok(deleted > 0)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn exists(&self, key: &[u8]) -> Result<bool> {
-        let db = self.db.lock().unwrap();
-        let exists: bool = db
-            .query_row(
-                "SELECT 1 FROM kv_entries WHERE key = ?",
-                params![key],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        Ok(exists)
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let exists: bool = db
+                .query_row(
+                    "SELECT 1 FROM kv_entries WHERE key = ?",
+                    params![&key_owned],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            Ok(exists)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn get_metadata(&self, key: &[u8]) -> Result<Option<KvEntryMetadata>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
 
-        let result = db
-            .query_row(
-                "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE key = ?",
-                params![key],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
-        match result {
-            Some((key, size, created_at, last_accessed, tag)) => Ok(Some(KvEntryMetadata {
-                key,
-                size,
-                created_at,
-                last_accessed,
-                tag,
-            })),
-            None => Ok(None),
-        }
+            let result = db
+                .query_row(
+                    "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE key = ?",
+                    params![&key_owned],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, i64>(1)? as u64,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            match result {
+                Some((key, size, created_at, last_accessed, tag)) => Ok(Some(KvEntryMetadata {
+                    key,
+                    size,
+                    created_at,
+                    last_accessed,
+                    tag,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn list(
@@ -261,10 +301,13 @@ impl KvStore for SqliteKvStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<KvEntryMetadata>> {
-        let raw_entries = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+        let tag_owned = tag.map(|t| t.to_string());
 
-            let query = if tag.is_some() {
+        let raw_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
+
+            let query = if tag_owned.is_some() {
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
             } else {
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
@@ -272,7 +315,7 @@ impl KvStore for SqliteKvStore {
 
             let mut stmt = db.prepare(query)?;
 
-            let mut rows = if let Some(t) = tag {
+            let mut rows = if let Some(ref t) = tag_owned {
                 stmt.query(params![t, limit as i64, offset as i64])?
             } else {
                 stmt.query(params![limit as i64, offset as i64])?
@@ -288,8 +331,10 @@ impl KvStore for SqliteKvStore {
                     row.get::<_, Option<String>>(4)?,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut entries = Vec::new();
         for (key, size, created_at, last_accessed, tag) in raw_entries {
@@ -306,8 +351,10 @@ impl KvStore for SqliteKvStore {
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<KvEntryMetadata>> {
-        let raw_entries = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+
+        let raw_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed ASC LIMIT ?",
@@ -324,8 +371,10 @@ impl KvStore for SqliteKvStore {
                     row.get::<_, Option<String>>(4)?,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut entries = Vec::new();
         for (key, size, created_at, last_accessed, tag) in raw_entries {
@@ -342,8 +391,10 @@ impl KvStore for SqliteKvStore {
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<KvEntryMetadata>> {
-        let raw_entries = {
-            let db = self.db.lock().unwrap();
+        let db = self.db.clone();
+
+        let raw_entries = spawn_blocking(move || {
+            let db = db.lock().unwrap();
 
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
@@ -360,8 +411,10 @@ impl KvStore for SqliteKvStore {
                     row.get::<_, Option<String>>(4)?,
                 ));
             }
-            entries
-        };
+            Ok::<_, Error>(entries)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         let mut entries = Vec::new();
         for (key, size, created_at, last_accessed, tag) in raw_entries {
@@ -378,36 +431,62 @@ impl KvStore for SqliteKvStore {
     }
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
-        let db = self.db.lock().unwrap();
-        let deleted = db.execute("DELETE FROM kv_entries WHERE tag = ?", params![tag])?;
-        Ok(deleted)
+        let db = self.db.clone();
+        let tag_owned = tag.to_string();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let deleted = db.execute("DELETE FROM kv_entries WHERE tag = ?", params![&tag_owned])?;
+            Ok(deleted)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn total_size(&self) -> Result<u64> {
-        let db = self.db.lock().unwrap();
-        let size: i64 = db.query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM kv_entries",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(size as u64)
+        let db = self.db.clone();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let size: i64 = db.query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM kv_entries",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(size as u64)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn count(&self) -> Result<u64> {
-        let db = self.db.lock().unwrap();
-        let count: i64 =
-            db.query_row("SELECT COUNT(*) FROM kv_entries", [], |row| row.get(0))?;
-        Ok(count as u64)
+        let db = self.db.clone();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let count: i64 =
+                db.query_row("SELECT COUNT(*) FROM kv_entries", [], |row| row.get(0))?;
+            Ok(count as u64)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 
     async fn touch(&self, key: &[u8]) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
-        db.execute(
-            "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
-            params![now, key],
-        )?;
-        Ok(())
+        let db = self.db.clone();
+        let key_owned = key.to_vec();
+
+        spawn_blocking(move || {
+            let db = db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
+                params![now, &key_owned],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
     }
 }
 
