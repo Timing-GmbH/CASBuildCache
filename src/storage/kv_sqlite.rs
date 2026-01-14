@@ -6,9 +6,10 @@ use crate::error::{Error, Result};
 use crate::storage::{KvEntryMetadata, KvStore, KvValue, PutResult};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
 /// SQLite-based Key-Value store
@@ -147,7 +148,7 @@ impl KvStore for SqliteKvStore {
         let key_owned = key.to_vec();
 
         let result = spawn_blocking(move || -> Result<Option<KvValue>> {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let result: Option<Vec<u8>> = db
                 .query_row(
@@ -184,7 +185,7 @@ impl KvStore for SqliteKvStore {
         let strict_mode = self.strict_mode;
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
 
             // Check if entry already exists
@@ -229,7 +230,7 @@ impl KvStore for SqliteKvStore {
         let key_owned = key.to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let deleted = db.execute("DELETE FROM kv_entries WHERE key = ?", params![&key_owned])?;
             Ok(deleted > 0)
         })
@@ -242,7 +243,7 @@ impl KvStore for SqliteKvStore {
         let key_owned = key.to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let exists: bool = db
                 .query_row(
                     "SELECT 1 FROM kv_entries WHERE key = ?",
@@ -262,7 +263,7 @@ impl KvStore for SqliteKvStore {
         let key_owned = key.to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let result = db
                 .query_row(
@@ -305,7 +306,7 @@ impl KvStore for SqliteKvStore {
         let tag_owned = tag.map(|t| t.to_string());
 
         let raw_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let query = if tag_owned.is_some() {
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
@@ -354,7 +355,7 @@ impl KvStore for SqliteKvStore {
         let db = self.db.clone();
 
         let raw_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed ASC LIMIT ?",
@@ -394,7 +395,7 @@ impl KvStore for SqliteKvStore {
         let db = self.db.clone();
 
         let raw_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
@@ -435,7 +436,7 @@ impl KvStore for SqliteKvStore {
         let tag_owned = tag.to_string();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let deleted = db.execute("DELETE FROM kv_entries WHERE tag = ?", params![&tag_owned])?;
             Ok(deleted)
         })
@@ -447,7 +448,7 @@ impl KvStore for SqliteKvStore {
         let db = self.db.clone();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let size: i64 = db.query_row(
                 "SELECT COALESCE(SUM(size), 0) FROM kv_entries",
                 [],
@@ -463,7 +464,7 @@ impl KvStore for SqliteKvStore {
         let db = self.db.clone();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let count: i64 =
                 db.query_row("SELECT COUNT(*) FROM kv_entries", [], |row| row.get(0))?;
             Ok(count as u64)
@@ -477,7 +478,7 @@ impl KvStore for SqliteKvStore {
         let key_owned = key.to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",

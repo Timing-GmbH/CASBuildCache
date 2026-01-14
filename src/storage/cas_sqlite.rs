@@ -8,8 +8,9 @@ use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId};
 use crate::storage::{CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
@@ -113,7 +114,7 @@ impl CasStore for SqliteCasStore {
         let tag_owned = tag.map(|t| t.to_string());
 
         let result = spawn_blocking(move || -> Result<PutResult> {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
 
             // Check if already exists
@@ -163,7 +164,7 @@ impl CasStore for SqliteCasStore {
         let verify_on_read = self.verify_on_read;
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let result: Option<Vec<u8>> = db
                 .query_row(
@@ -223,7 +224,7 @@ impl CasStore for SqliteCasStore {
         let tag_owned = tag.map(|t| t.to_string());
 
         let result = spawn_blocking(move || -> Result<PutResult> {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
 
             // Check if already exists
@@ -294,7 +295,7 @@ impl CasStore for SqliteCasStore {
         let verify_on_read = self.verify_on_read;
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let data: Option<Vec<u8>> = db
                 .query_row(
@@ -369,7 +370,7 @@ impl CasStore for SqliteCasStore {
         let id_bytes = id.as_bytes().to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             // Check both tables
             let in_blobs: bool = db
@@ -405,7 +406,7 @@ impl CasStore for SqliteCasStore {
         let id_bytes = id.as_bytes().to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let deleted_blobs =
                 db.execute("DELETE FROM cas_blobs WHERE id = ?", params![&id_bytes])?;
@@ -428,7 +429,7 @@ impl CasStore for SqliteCasStore {
         let id_clone = id.clone();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             // Try blobs first
             let blob_result = db
@@ -509,7 +510,7 @@ impl CasStore for SqliteCasStore {
 
         // Collect all data in one spawn_blocking call including num_refs for objects
         let all_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             // Query blobs
             let blob_query = if tag_owned.is_some() {
@@ -614,7 +615,7 @@ impl CasStore for SqliteCasStore {
         let db = self.db.clone();
 
         let raw_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             // Use UNION to get both blobs and objects sorted by last_accessed
             let query = "SELECT id, size, 0 as is_object, created_at, last_accessed, tag FROM cas_blobs
@@ -676,7 +677,7 @@ impl CasStore for SqliteCasStore {
         let db = self.db.clone();
 
         let raw_entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let query = "SELECT id, size, 0 as is_object, created_at, last_accessed, tag FROM cas_blobs WHERE last_accessed < ?
                          UNION ALL
@@ -738,7 +739,7 @@ impl CasStore for SqliteCasStore {
         let tag_owned = tag.to_string();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             // Delete references first (for objects being deleted)
             db.execute(
@@ -761,7 +762,7 @@ impl CasStore for SqliteCasStore {
         let db = self.db.clone();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let blob_size: i64 =
                 db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_blobs", [], |row| {
@@ -783,7 +784,7 @@ impl CasStore for SqliteCasStore {
         let db = self.db.clone();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
 
             let blob_count: i64 =
                 db.query_row("SELECT COUNT(*) FROM cas_blobs", [], |row| row.get(0))?;
@@ -801,7 +802,7 @@ impl CasStore for SqliteCasStore {
         let id_bytes = id.as_bytes().to_vec();
 
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
 
             db.execute(

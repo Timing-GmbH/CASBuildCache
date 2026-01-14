@@ -11,8 +11,9 @@ use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId, CAS
 use crate::storage::{CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
@@ -235,7 +236,7 @@ impl CasStore for FileCasStore {
             let id_clone = id.clone();
             let path_clone = path.clone();
             let result = spawn_blocking(move || {
-                let db = db.lock().unwrap();
+                let db = db.lock();
                 Self::update_metadata_sync(&db, &id_clone, data_len, false, 0, &path_clone, tag_owned.as_deref())
             })
             .await
@@ -249,7 +250,7 @@ impl CasStore for FileCasStore {
         let id_clone = id.clone();
         let path_clone = path.clone();
         let result = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             Self::update_metadata_sync(&db, &id_clone, data_len, false, 0, &path_clone, tag_owned.as_deref())
         })
         .await
@@ -282,7 +283,7 @@ impl CasStore for FileCasStore {
             let db = self.metadata_db.clone();
             let id_bytes = id.as_bytes().to_vec();
             let _ = spawn_blocking(move || {
-                let db = db.lock().unwrap();
+                let db = db.lock();
                 db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
             })
             .await;
@@ -293,7 +294,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let id_bytes = id.as_bytes().to_vec();
         let _ = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
@@ -336,7 +337,7 @@ impl CasStore for FileCasStore {
             let id_clone = id.clone();
             let path_clone = path.clone();
             let result = spawn_blocking(move || {
-                let db = db.lock().unwrap();
+                let db = db.lock();
                 Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
             })
             .await
@@ -351,7 +352,7 @@ impl CasStore for FileCasStore {
         let id_clone = id.clone();
         let path_clone = path.clone();
         let result = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
         })
         .await
@@ -390,7 +391,7 @@ impl CasStore for FileCasStore {
             let db = self.metadata_db.clone();
             let id_bytes = id.as_bytes().to_vec();
             let _ = spawn_blocking(move || {
-                let db = db.lock().unwrap();
+                let db = db.lock();
                 db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
             })
             .await;
@@ -401,7 +402,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let id_bytes = id.as_bytes().to_vec();
         let _ = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
@@ -435,7 +436,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let id_bytes = id.as_bytes().to_vec();
         let exists: bool = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.query_row(
                 "SELECT 1 FROM cas_entries WHERE id = ?",
                 params![id_bytes],
@@ -476,7 +477,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let id_bytes = id.as_bytes().to_vec();
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.execute("DELETE FROM cas_entries WHERE id = ?", params![id_bytes])
         })
         .await
@@ -490,7 +491,7 @@ impl CasStore for FileCasStore {
         let id_bytes = id.as_bytes().to_vec();
 
         let result = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.query_row(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE id = ?",
@@ -539,7 +540,7 @@ impl CasStore for FileCasStore {
         let tag_owned = tag.map(|t| t.to_string());
 
         let entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let mut entries = Vec::new();
 
             if let Some(t) = tag_owned.as_deref() {
@@ -604,7 +605,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
 
         let entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let mut stmt = db.prepare(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries ORDER BY last_accessed ASC LIMIT ?",
@@ -648,7 +649,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
 
         let entries = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let mut stmt = db.prepare(
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
@@ -695,7 +696,7 @@ impl CasStore for FileCasStore {
         let tag_owned = tag.to_string();
 
         let paths = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let mut stmt = db.prepare("SELECT file_path FROM cas_entries WHERE tag = ?")?;
             let mut rows = stmt.query(params![tag_owned])?;
             let mut paths = Vec::new();
@@ -718,7 +719,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let tag_owned = tag.to_string();
         let count = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.execute("DELETE FROM cas_entries WHERE tag = ?", params![tag_owned])
         })
         .await
@@ -730,7 +731,7 @@ impl CasStore for FileCasStore {
     async fn total_size(&self) -> Result<u64> {
         let db = self.metadata_db.clone();
         let size: i64 = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.query_row("SELECT COALESCE(SUM(size), 0) FROM cas_entries", [], |row| {
                 row.get(0)
             })
@@ -743,7 +744,7 @@ impl CasStore for FileCasStore {
     async fn count(&self) -> Result<u64> {
         let db = self.metadata_db.clone();
         let count: i64 = spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             db.query_row("SELECT COUNT(*) FROM cas_entries", [], |row| row.get(0))
         })
         .await
@@ -755,7 +756,7 @@ impl CasStore for FileCasStore {
         let db = self.metadata_db.clone();
         let id_bytes = id.as_bytes().to_vec();
         spawn_blocking(move || {
-            let db = db.lock().unwrap();
+            let db = db.lock();
             let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
