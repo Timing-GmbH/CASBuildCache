@@ -78,6 +78,7 @@ impl FileCasStore {
         export_dir: PathBuf,
         levels: u8,
         verify_on_read: bool,
+        wal_mode: bool,
     ) -> Result<Self> {
         std::fs::create_dir_all(&base_dir)?;
         std::fs::create_dir_all(&export_dir)?;
@@ -85,8 +86,11 @@ impl FileCasStore {
         let db_path = base_dir.join("metadata.db");
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode for better concurrent access
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        if wal_mode {
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        } else {
+            conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
+        }
 
         // Create metadata table
         conn.execute(
@@ -366,7 +370,7 @@ impl CasStore for FileCasStore {
         let refs: Vec<CasId> = object.references.clone();
         let id = hash_object(&object.data, &refs);
         let path = self.get_path(&id, true);
-        let data_len = object.data.len() as u64;
+        let object_size = (4 + (object.references.len() * CAS_ID_LENGTH) + object.data.len()) as u64;
         let num_refs = object.references.len();
         let tag_owned = tag.map(|t| t.to_string());
 
@@ -377,7 +381,7 @@ impl CasStore for FileCasStore {
             let path_clone = path.clone();
             let result = spawn_blocking(move || {
                 let db = db.lock();
-                Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
+                Self::update_metadata_sync(&db, &id_clone, object_size, true, num_refs, &path_clone, tag_owned.as_deref())
             })
             .await
             .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
@@ -392,7 +396,7 @@ impl CasStore for FileCasStore {
         let path_clone = path.clone();
         let result = spawn_blocking(move || {
             let db = db.lock();
-            Self::update_metadata_sync(&db, &id_clone, data_len, true, num_refs, &path_clone, tag_owned.as_deref())
+            Self::update_metadata_sync(&db, &id_clone, object_size, true, num_refs, &path_clone, tag_owned.as_deref())
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
@@ -722,6 +726,7 @@ mod tests {
             temp_dir.path().join("cas"),
             temp_dir.path().join("exports"),
             2,
+            true,
             true,
         )
         .unwrap();

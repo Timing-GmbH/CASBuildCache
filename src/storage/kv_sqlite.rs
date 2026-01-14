@@ -55,20 +55,28 @@ pub struct SqliteKvStore {
 
 impl SqliteKvStore {
     /// Create a new SQLite KV store
-    pub fn new(db_path: PathBuf, strict_mode: bool) -> Result<Self> {
+    pub fn new(db_path: PathBuf, strict_mode: bool, wal_mode: bool) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode and optimize for our use case
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-64000;
-             PRAGMA temp_store=MEMORY;",
-        )?;
+        if wal_mode {
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA cache_size=-64000;
+                 PRAGMA temp_store=MEMORY;",
+            )?;
+        } else {
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA synchronous=FULL;
+                 PRAGMA cache_size=-64000;
+                 PRAGMA temp_store=MEMORY;",
+            )?;
+        }
 
         // Create table for key-value entries
         conn.execute(
@@ -112,7 +120,10 @@ impl SqliteKvStore {
         let num_entries = value.entries.len() as u32;
         data.extend_from_slice(&num_entries.to_le_bytes());
 
-        for (key, val) in &value.entries {
+        let mut keys: Vec<_> = value.entries.keys().collect();
+        keys.sort();
+        for key in keys {
+            let val = &value.entries[key];
             let key_bytes = key.as_bytes();
             data.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
             data.extend_from_slice(key_bytes);
@@ -461,7 +472,7 @@ mod tests {
 
     async fn create_test_store() -> (SqliteKvStore, TempDir) {
         let temp_dir = TempDir::new().unwrap();
-        let store = SqliteKvStore::new(temp_dir.path().join("kv.db"), false).unwrap();
+        let store = SqliteKvStore::new(temp_dir.path().join("kv.db"), false, true).unwrap();
         (store, temp_dir)
     }
 
@@ -503,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn test_strict_mode_conflict() {
         let temp_dir = TempDir::new().unwrap();
-        let store = SqliteKvStore::new(temp_dir.path().join("kv.db"), true).unwrap();
+        let store = SqliteKvStore::new(temp_dir.path().join("kv.db"), true, true).unwrap();
 
         let key = b"test_key";
 
@@ -519,6 +530,29 @@ mod tests {
         let result = store.put(key, &value2, None).await;
 
         assert!(matches!(result, Err(Error::KeyConflict)));
+    }
+
+    #[tokio::test]
+    async fn test_strict_mode_same_value_different_order() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = SqliteKvStore::new(temp_dir.path().join("kv.db"), true, true).unwrap();
+
+        let key = b"test_key";
+
+        let mut entries1 = HashMap::new();
+        entries1.insert("output".to_string(), b"id1".to_vec());
+        entries1.insert("diagnostics".to_string(), b"id2".to_vec());
+        let value1 = KvValue { entries: entries1 };
+
+        let mut entries2 = HashMap::new();
+        entries2.insert("diagnostics".to_string(), b"id2".to_vec());
+        entries2.insert("output".to_string(), b"id1".to_vec());
+        let value2 = KvValue { entries: entries2 };
+
+        store.put(key, &value1, None).await.unwrap();
+        let result = store.put(key, &value2, None).await.unwrap();
+
+        assert_eq!(result, PutResult::AlreadyExists);
     }
 
     #[tokio::test]

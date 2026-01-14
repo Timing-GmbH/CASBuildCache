@@ -4,7 +4,7 @@
 //! Good for smaller caches or when you want everything in one place.
 
 use crate::error::{Error, Result};
-use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId};
+use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId, CAS_ID_LENGTH};
 use crate::storage::{now_timestamp, CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -49,7 +49,12 @@ pub struct SqliteCasStore {
 
 impl SqliteCasStore {
     /// Create a new SQLite CAS store
-    pub fn new(db_path: PathBuf, export_dir: PathBuf, verify_on_read: bool) -> Result<Self> {
+    pub fn new(
+        db_path: PathBuf,
+        export_dir: PathBuf,
+        verify_on_read: bool,
+        wal_mode: bool,
+    ) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -57,13 +62,21 @@ impl SqliteCasStore {
 
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode and optimize for our use case
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-64000;
-             PRAGMA temp_store=MEMORY;",
-        )?;
+        if wal_mode {
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA cache_size=-64000;
+                 PRAGMA temp_store=MEMORY;",
+            )?;
+        } else {
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA synchronous=FULL;
+                 PRAGMA cache_size=-64000;
+                 PRAGMA temp_store=MEMORY;",
+            )?;
+        }
 
         // Create tables
         conn.execute(
@@ -244,6 +257,7 @@ impl CasStore for SqliteCasStore {
             .iter()
             .map(|r| r.as_bytes().to_vec())
             .collect();
+        let object_size = (4 + (object.references.len() * CAS_ID_LENGTH) + data_owned.len()) as u64;
         let tag_owned = tag.map(|t| t.to_string());
 
         let result = spawn_blocking(move || -> Result<PutResult> {
@@ -271,7 +285,7 @@ impl CasStore for SqliteCasStore {
             db.execute(
                 "INSERT INTO cas_objects (id, data, size, created_at, last_accessed, tag)
                  VALUES (?, ?, ?, ?, ?, ?)",
-                params![&id_bytes, &data_owned, data_owned.len() as i64, now, now, tag_owned],
+                params![&id_bytes, &data_owned, object_size as i64, now, now, tag_owned],
             )?;
 
             // Insert references
@@ -520,108 +534,42 @@ impl CasStore for SqliteCasStore {
     ) -> Result<Vec<CasEntryMetadata>> {
         let db = self.db.clone();
         let tag_owned = tag.map(|t| t.to_string());
-
-        // Collect all data in one spawn_blocking call including num_refs for objects
-        let all_entries = spawn_blocking(move || {
+        let raw_entries = spawn_blocking(move || {
             let db = db.lock();
 
-            // Query blobs
-            let blob_query = if tag_owned.is_some() {
-                "SELECT id, size, created_at, last_accessed, tag FROM cas_blobs WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-            } else {
-                "SELECT id, size, created_at, last_accessed, tag FROM cas_blobs ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-            };
+            let query = "SELECT id, size, 0 as is_object, created_at, last_accessed, tag, 0 as num_refs
+                         FROM cas_blobs
+                         WHERE (?1 IS NULL OR tag = ?1)
+                         UNION ALL
+                         SELECT id, size, 1 as is_object, created_at, last_accessed, tag,
+                                (SELECT COUNT(*) FROM cas_references WHERE object_id = cas_objects.id) as num_refs
+                         FROM cas_objects
+                         WHERE (?1 IS NULL OR tag = ?1)
+                         ORDER BY last_accessed DESC
+                         LIMIT ?2 OFFSET ?3";
 
-            let mut stmt = db.prepare(blob_query)?;
-            let mut rows = if let Some(ref t) = tag_owned {
-                stmt.query(params![t, limit as i64, offset as i64])?
-            } else {
-                stmt.query(params![limit as i64, offset as i64])?
-            };
+            let mut stmt = db.prepare(query)?;
+            let mut rows = stmt.query(params![tag_owned, limit as i64, offset as i64])?;
 
-            let mut blob_entries = Vec::new();
+            let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
-                let id_bytes: Vec<u8> = row.get(0)?;
-                blob_entries.push((
-                    id_bytes,
+                entries.push((
+                    row.get::<_, Vec<u8>>(0)?,
                     row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, i32>(2)? != 0,
                     row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)? as usize,
                 ));
             }
-            drop(rows);
-            drop(stmt);
 
-            // Query objects (if we haven't hit the limit)
-            let mut object_entries = Vec::new();
-            if blob_entries.len() < limit {
-                let remaining = limit - blob_entries.len();
-                let obj_query = if tag_owned.is_some() {
-                    "SELECT id, size, created_at, last_accessed, tag FROM cas_objects WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-                } else {
-                    "SELECT id, size, created_at, last_accessed, tag FROM cas_objects ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-                };
-
-                let mut stmt = db.prepare(obj_query)?;
-                let mut rows = if let Some(ref t) = tag_owned {
-                    stmt.query(params![t, remaining as i64, 0i64])?
-                } else {
-                    stmt.query(params![remaining as i64, 0i64])?
-                };
-
-                while let Some(row) = rows.next()? {
-                    let id_bytes: Vec<u8> = row.get(0)?;
-                    // Get num_refs for this object
-                    let num_refs: i64 = db.query_row(
-                        "SELECT COUNT(*) FROM cas_references WHERE object_id = ?",
-                        params![&id_bytes],
-                        |row| row.get(0),
-                    )?;
-                    object_entries.push((
-                        id_bytes,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        num_refs as usize,
-                    ));
-                }
-            }
-
-            Ok::<_, Error>((blob_entries, object_entries))
+            Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let (blob_entries, object_entries) = all_entries;
-        let mut entries = Vec::new();
-
-        for (id_bytes, size, created_at, last_accessed, tag) in blob_entries {
-            entries.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object: false,
-                num_references: 0,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        for (id_bytes, size, created_at, last_accessed, tag, num_refs) in object_entries {
-            entries.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object: true,
-                num_references: num_refs,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        raw_rows_to_cas_metadata(raw_entries)
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<CasEntryMetadata>> {
@@ -811,13 +759,16 @@ impl CasStore for SqliteCasStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use tempfile::TempDir;
+    use tokio::time::{sleep, Duration};
 
     async fn create_test_store() -> (SqliteCasStore, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let store = SqliteCasStore::new(
             temp_dir.path().join("cas.db"),
             temp_dir.path().join("exports"),
+            true,
             true,
         )
         .unwrap();
@@ -854,5 +805,43 @@ mod tests {
 
         assert_eq!(loaded.data, object.data);
         assert_eq!(loaded.references.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_pagination_across_types() {
+        let (store, _temp) = create_test_store().await;
+
+        let _ = store.save_blob(b"blob1", None).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let object1 = CasObject {
+            data: b"object1".to_vec(),
+            references: vec![],
+        };
+        let _ = store.put_object(&object1, None).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let _ = store.save_blob(b"blob2", None).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let object2 = CasObject {
+            data: b"object2".to_vec(),
+            references: vec![],
+        };
+        let _ = store.put_object(&object2, None).await.unwrap();
+
+        let full = store.list(None, 100, 0).await.unwrap();
+        assert_eq!(full.len(), 4);
+
+        let page1 = store.list(None, 2, 0).await.unwrap();
+        let page2 = store.list(None, 2, 2).await.unwrap();
+        let page3 = store.list(None, 2, 4).await.unwrap();
+
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        for entry in page1.into_iter().chain(page2).chain(page3) {
+            total += 1;
+            seen.insert(entry.id);
+        }
+
+        assert_eq!(total, seen.len());
+        assert_eq!(seen.len(), full.len());
     }
 }
