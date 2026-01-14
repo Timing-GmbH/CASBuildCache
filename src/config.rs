@@ -55,9 +55,8 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        let state_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("cas-build-cache");
+        let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let state_dir = home_dir.join(".local/state/cas-build-cache");
 
         Self {
             socket_path: state_dir.join("cache.sock"),
@@ -93,9 +92,8 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("cas-build-cache");
+        let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let cache_dir = home_dir.join(".cache/cas-build-cache");
 
         Self {
             base_dir: cache_dir,
@@ -254,8 +252,9 @@ impl Config {
 
     /// Try to load configuration from default paths, or return default config
     fn load_from_default_paths() -> Result<Self> {
+        let home_dir = dirs::home_dir();
         let default_paths = [
-            dirs::config_dir().map(|d| d.join("cas-build-cache/config.toml")),
+            home_dir.map(|d| d.join(".config/cas-build-cache/config.toml")),
             Some(PathBuf::from("/etc/cas-build-cache/config.toml")),
             Some(PathBuf::from("./config.toml")),
         ];
