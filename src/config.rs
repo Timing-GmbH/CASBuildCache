@@ -239,7 +239,10 @@ impl Config {
                 let content = std::fs::read_to_string(p)?;
                 toml::from_str(&content)?
             } else {
-                Self::load_from_default_paths()?
+                return Err(crate::error::Error::Config(format!(
+                    "Configuration file not found: {}",
+                    p.display()
+                )));
             }
         } else {
             Self::load_from_default_paths()?
