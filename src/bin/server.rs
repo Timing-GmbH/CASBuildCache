@@ -93,17 +93,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.server.export_dir.clone(),
             config.storage.cas_directory_levels,
             config.storage.verify_on_read,
+            config.storage.sqlite_wal_mode,
         )?),
         CasBackendType::Sqlite => Arc::new(SqliteCasStore::new(
             config.cas_db_path(),
             config.server.export_dir.clone(),
             config.storage.verify_on_read,
+            config.storage.sqlite_wal_mode,
         )?),
         CasBackendType::Memory => Arc::new(MemoryCasStore::new(config.server.export_dir.clone())),
     };
 
     let kv_store: Arc<dyn KvStore> = match config.storage.kv_backend {
-        KvBackendType::Sqlite => Arc::new(SqliteKvStore::new(config.kv_db_path(), false)?),
+        KvBackendType::Sqlite => Arc::new(SqliteKvStore::new(
+            config.kv_db_path(),
+            false,
+            config.storage.sqlite_wal_mode,
+        )?),
         KvBackendType::Memory => Arc::new(MemoryKvStore::new(false)),
     };
 

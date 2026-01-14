@@ -58,8 +58,8 @@
 //! use cas_build_cache::storage::kv_sqlite::SqliteKvStore;
 //!
 //! // Create storage backends
-//! let cas = FileCasStore::new("/path/to/cache/cas", "/path/to/exports", 2)?;
-//! let kv = SqliteKvStore::new("/path/to/cache/kv.db", false)?;
+//! let cas = FileCasStore::new("/path/to/cache/cas", "/path/to/exports", 2, false, true)?;
+//! let kv = SqliteKvStore::new("/path/to/cache/kv.db", false, true)?;
 //!
 //! // Store a blob
 //! let (id, result) = cas.save_blob(b"Hello, World!", None).await?;
