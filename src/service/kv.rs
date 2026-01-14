@@ -54,7 +54,8 @@ impl KeyValueDb for KvService {
 
         match self.store.get(key).await {
             Ok(Some(value)) => {
-                debug!("GetValue: hit, {} entries", value.entries.len());
+                let total_bytes: usize = value.entries.values().map(|v| v.len()).sum();
+                debug!("GetValue: hit, {} entries, {} bytes", value.entries.len(), total_bytes);
                 Ok(Response::new(GetValueResponse {
                     outcome: GetOutcome::Success as i32,
                     contents: Some(crate::proto::kv::get_value_response::Contents::Value(
@@ -93,18 +94,20 @@ impl KeyValueDb for KvService {
             Status::invalid_argument("missing value")
         })?;
 
+        let total_bytes: usize = value.entries.values().map(|v| v.len()).sum();
         debug!(
-            "PutValue: key={} ({} bytes), {} entries",
+            "PutValue: key={} ({} bytes), {} entries, {} bytes",
             hex::encode(&key[..key.len().min(16)]),
             key.len(),
-            value.entries.len()
+            value.entries.len(),
+            total_bytes
         );
 
         let kv_value = Self::proto_to_kv_value(value);
 
         match self.store.put(key, &kv_value, None).await {
             Ok(_) => {
-                debug!("PutValue: success");
+                debug!("PutValue: success, {} entries, {} bytes", value.entries.len(), total_bytes);
                 Ok(Response::new(PutValueResponse { error: None }))
             }
             Err(Error::KeyConflict) => {

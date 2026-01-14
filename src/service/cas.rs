@@ -114,9 +114,12 @@ impl CasdbService for CasService {
             references: refs,
         };
 
+        let data_len = storage_object.data.len();
+        let refs_len = storage_object.references.len();
+
         match self.store.put_object(&storage_object, None).await {
             Ok((id, _)) => {
-                debug!("Put: success, id={}", id);
+                debug!("Put: success, id={}, {} bytes, {} refs", id, data_len, refs_len);
                 Ok(Response::new(CasPutResponse {
                     contents: Some(crate::proto::cas::cas_put_response::Contents::CasId(
                         Self::cas_id_to_proto(&id),
@@ -153,7 +156,8 @@ impl CasdbService for CasService {
         if write_to_disk {
             match self.store.get_object_to_file(&id, &self.export_dir).await {
                 Ok(Some((path, refs))) => {
-                    debug!("Get: hit (file), path={:?}", path);
+                    let file_size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                    debug!("Get: hit (file), {} bytes, {} refs, path={:?}", file_size, refs.len(), path);
                     Ok(Response::new(CasGetResponse {
                         outcome: GetOutcome::Success as i32,
                         contents: Some(crate::proto::cas::cas_get_response::Contents::Data(
@@ -186,7 +190,7 @@ impl CasdbService for CasService {
         } else {
             match self.store.get_object(&id).await {
                 Ok(Some(object)) => {
-                    debug!("Get: hit (inline), {} bytes", object.data.len());
+                    debug!("Get: hit (inline), {} bytes, {} refs", object.data.len(), object.references.len());
                     Ok(Response::new(CasGetResponse {
                         outcome: GetOutcome::Success as i32,
                         contents: Some(crate::proto::cas::cas_get_response::Contents::Data(
@@ -276,7 +280,8 @@ impl CasdbService for CasService {
         if write_to_disk {
             match self.store.load_blob_to_file(&id, &self.export_dir).await {
                 Ok(Some(path)) => {
-                    debug!("Load: hit (file), path={:?}", path);
+                    let file_size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                    debug!("Load: hit (file), {} bytes, path={:?}", file_size, path);
                     Ok(Response::new(CasLoadResponse {
                         outcome: LoadOutcome::Success as i32,
                         contents: Some(crate::proto::cas::cas_load_response::Contents::Data(

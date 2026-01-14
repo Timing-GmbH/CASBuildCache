@@ -41,30 +41,50 @@ struct Args {
     /// Run in foreground (don't daemonize)
     #[arg(short, long)]
     foreground: bool,
+
+    /// Enable verbose logging (debug level)
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cas_build_cache=info,tower_http=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
-    // Handle generate-config flag
-    if let Some(path) = args.generate_config {
-        Config::generate_default(&path)?;
+    // Handle generate-config flag early (before logging init)
+    if let Some(path) = &args.generate_config {
+        Config::generate_default(path)?;
         println!("Generated default configuration at: {}", path.display());
         return Ok(());
     }
 
-    // Load configuration
+    // Load configuration (needed for log level)
     let mut config = Config::load(args.config.as_deref())?;
+
+    // Determine log level: CLI flag > env var > config > default
+    let log_level = if args.verbose {
+        "debug"
+    } else if std::env::var("RUST_LOG").is_ok() {
+        // Let EnvFilter handle it
+        ""
+    } else {
+        &config.logging.level
+    };
+
+    // Initialize logging
+    let env_filter = if log_level.is_empty() {
+        tracing_subscriber::EnvFilter::from_default_env()
+    } else {
+        tracing_subscriber::EnvFilter::new(format!(
+            "cas_build_cache={},tower_http={}",
+            log_level, log_level
+        ))
+    };
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .init();
 
     // Override socket path if specified
     if let Some(socket) = args.socket {
@@ -72,6 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("CAS Build Cache Server starting");
+    if args.verbose {
+        info!("Verbose logging enabled");
+    }
     info!("Socket path: {}", config.server.socket_path.display());
     info!("Storage directory: {}", config.storage.base_dir.display());
     info!(
