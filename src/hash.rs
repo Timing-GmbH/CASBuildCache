@@ -1,25 +1,91 @@
-//! Hashing utilities for the CAS Build Cache
+//! Hashing utilities for the CAS Build Cache.
 //!
-//! Uses BLAKE3 for fast, secure content hashing with domain separation
-//! between blobs and objects.
+//! This module provides content hashing using [BLAKE3](https://github.com/BLAKE3-team/BLAKE3),
+//! a fast, secure cryptographic hash function. The hash output is used to create
+//! content-addressable identifiers ([`CasId`]) for stored data.
+//!
+//! # Domain Separation
+//!
+//! To prevent hash collisions between different types of content, this module
+//! uses domain separation prefixes:
+//!
+//! - **Blobs**: `BLAKE3("cas-build-cache:blob:v1:" || data)`
+//! - **Objects**: `BLAKE3("cas-build-cache:object:v1:" || data || num_refs || refs...)`
+//!
+//! This ensures that a blob and an object with the same raw data will have
+//! different hashes, and that objects with different references have different hashes.
+//!
+//! # Why BLAKE3?
+//!
+//! BLAKE3 was chosen for several reasons:
+//! - **Speed**: Significantly faster than SHA-256, especially for large files
+//! - **Parallelism**: Can utilize multiple cores for hashing large data
+//! - **Security**: Modern design with 256-bit security level
+//! - **Simplicity**: Single, well-analyzed algorithm
 
 use crate::error::{Error, Result};
 
-/// Domain separator for blob hashing
+/// Domain separator for blob hashing.
+///
+/// Prepended to blob data before hashing to ensure blobs and objects
+/// with the same data produce different hashes.
 const BLOB_DOMAIN: &[u8] = b"cas-build-cache:blob:v1:";
 
-/// Domain separator for object hashing (includes references)
+/// Domain separator for object hashing.
+///
+/// Prepended to object data before hashing, followed by the number
+/// of references and each reference ID.
 const OBJECT_DOMAIN: &[u8] = b"cas-build-cache:object:v1:";
 
-/// Length of a CAS ID in bytes (BLAKE3 256-bit output)
+/// Length of a CAS ID in bytes (BLAKE3 256-bit output).
 pub const CAS_ID_LENGTH: usize = 32;
 
-/// A content-addressable storage ID
+/// A content-addressable storage identifier.
+///
+/// A `CasId` is a 32-byte (256-bit) BLAKE3 hash that uniquely identifies
+/// content in the CAS. The hash is computed from the content data with
+/// domain separation to distinguish between blobs and objects.
+///
+/// # Display
+///
+/// `CasId` implements `Display` to show its hex representation, making it
+/// easy to log or display identifiers.
+///
+/// # Example
+///
+/// ```
+/// use cas_build_cache::hash::{hash_blob, CasId};
+///
+/// let id = hash_blob(b"Hello, World!");
+/// println!("Content ID: {}", id);  // Prints 64 hex characters
+///
+/// // Round-trip through hex
+/// let hex = id.to_hex();
+/// let parsed = CasId::from_hex(&hex).unwrap();
+/// assert_eq!(id, parsed);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CasId([u8; CAS_ID_LENGTH]);
 
 impl CasId {
-    /// Create a CasId from raw bytes
+    /// Creates a `CasId` from raw bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Exactly 32 bytes representing the hash
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCasId`] if `bytes` is not exactly 32 bytes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cas_build_cache::hash::{CasId, CAS_ID_LENGTH};
+    ///
+    /// let bytes = [0u8; CAS_ID_LENGTH];
+    /// let id = CasId::from_bytes(&bytes).unwrap();
+    /// ```
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CAS_ID_LENGTH {
             return Err(Error::InvalidCasId(format!(
@@ -33,33 +99,69 @@ impl CasId {
         Ok(Self(id))
     }
 
-    /// Create a CasId from a hex string
+    /// Creates a `CasId` from a hexadecimal string.
+    ///
+    /// # Arguments
+    ///
+    /// * `hex` - A 64-character hexadecimal string
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCasId`] if `hex` is not valid hexadecimal
+    /// or not the correct length.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cas_build_cache::hash::CasId;
+    ///
+    /// let hex = "a".repeat(64);
+    /// let id = CasId::from_hex(&hex).unwrap();
+    /// assert_eq!(id.to_hex(), hex);
+    /// ```
     pub fn from_hex(hex: &str) -> Result<Self> {
         let bytes = hex::decode(hex).map_err(|e| Error::InvalidCasId(e.to_string()))?;
         Self::from_bytes(&bytes)
     }
 
-    /// Get the raw bytes of this CasId
+    /// Returns the raw bytes of this `CasId`.
+    ///
+    /// # Returns
+    ///
+    /// A 32-byte slice containing the hash bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Get the hex string representation
+    /// Returns the hexadecimal string representation.
+    ///
+    /// # Returns
+    ///
+    /// A 64-character lowercase hexadecimal string.
     pub fn to_hex(&self) -> String {
         hex::encode(&self.0)
     }
 
-    /// Get the first two hex characters (for directory fanout level 1)
+    /// Returns the first hex byte prefix (2 characters).
+    ///
+    /// Used for first-level directory fanout in file-based storage.
+    /// For a hash `abcdef...`, this returns `"ab"`.
     pub fn prefix1(&self) -> String {
         hex::encode(&self.0[..1])
     }
 
-    /// Get the second two hex characters (for directory fanout level 2)
+    /// Returns the second hex byte prefix (2 characters).
+    ///
+    /// Used for second-level directory fanout in file-based storage.
+    /// For a hash `abcdef...`, this returns `"cd"`.
     pub fn prefix2(&self) -> String {
         hex::encode(&self.0[1..2])
     }
 
-    /// Get the third two hex characters (for directory fanout level 3)
+    /// Returns the third hex byte prefix (2 characters).
+    ///
+    /// Used for third-level directory fanout in file-based storage.
+    /// For a hash `abcdef...`, this returns `"ef"`.
     pub fn prefix3(&self) -> String {
         hex::encode(&self.0[2..3])
     }
@@ -77,7 +179,34 @@ impl AsRef<[u8]> for CasId {
     }
 }
 
-/// Hash a blob (raw bytes without references)
+/// Computes the content hash of a blob.
+///
+/// A blob is raw data without any references to other CAS entries.
+/// The hash is computed as `BLAKE3(domain_prefix || data)` where the
+/// domain prefix ensures blobs and objects produce different hashes
+/// even with identical data.
+///
+/// # Arguments
+///
+/// * `data` - The raw bytes to hash
+///
+/// # Returns
+///
+/// A [`CasId`] that uniquely identifies this content. Identical data
+/// will always produce identical IDs.
+///
+/// # Example
+///
+/// ```
+/// use cas_build_cache::hash::hash_blob;
+///
+/// let id1 = hash_blob(b"Hello, World!");
+/// let id2 = hash_blob(b"Hello, World!");
+/// assert_eq!(id1, id2);  // Same content = same ID
+///
+/// let id3 = hash_blob(b"Different content");
+/// assert_ne!(id1, id3);  // Different content = different ID
+/// ```
 pub fn hash_blob(data: &[u8]) -> CasId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(BLOB_DOMAIN);
@@ -86,12 +215,47 @@ pub fn hash_blob(data: &[u8]) -> CasId {
     CasId(*hash.as_bytes())
 }
 
-/// Hash a CAS object (blob data + references)
+/// Computes the content hash of a CAS object (data plus references).
+///
+/// Objects extend blobs by including references to other CAS entries.
+/// The hash includes both the data and the references, ensuring that
+/// objects with different dependencies have different IDs.
+///
+/// # Hash Computation
 ///
 /// The hash is computed as:
-/// BLAKE3(OBJECT_DOMAIN || blob_data || num_refs || ref1 || ref2 || ...)
+/// ```text
+/// BLAKE3(domain_prefix || data || num_refs || ref1 || ref2 || ...)
+/// ```
 ///
-/// This ensures that objects with different references produce different hashes.
+/// Where:
+/// - `domain_prefix` is the object domain separator
+/// - `data` is the blob content
+/// - `num_refs` is the reference count as a little-endian u64
+/// - Each `ref` is a 32-byte CasId
+///
+/// # Arguments
+///
+/// * `data` - The blob data portion of the object
+/// * `references` - CAS IDs of entries this object depends on
+///
+/// # Returns
+///
+/// A [`CasId`] that uniquely identifies this object. Objects with the
+/// same data but different references will have different IDs.
+///
+/// # Example
+///
+/// ```
+/// use cas_build_cache::hash::{hash_blob, hash_object};
+///
+/// let dep1 = hash_blob(b"dependency 1");
+/// let dep2 = hash_blob(b"dependency 2");
+///
+/// let obj1 = hash_object(b"object data", &[dep1.clone()]);
+/// let obj2 = hash_object(b"object data", &[dep1.clone(), dep2.clone()]);
+/// assert_ne!(obj1, obj2);  // Different references = different ID
+/// ```
 pub fn hash_object(data: &[u8], references: &[CasId]) -> CasId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(OBJECT_DOMAIN);
@@ -110,13 +274,57 @@ pub fn hash_object(data: &[u8], references: &[CasId]) -> CasId {
     CasId(*hash.as_bytes())
 }
 
-/// Verify that data matches a given CasId (for blobs)
+/// Verifies that data matches an expected blob hash.
+///
+/// # Arguments
+///
+/// * `data` - The data to verify
+/// * `expected` - The expected CAS ID
+///
+/// # Returns
+///
+/// `true` if `hash_blob(data) == expected`, `false` otherwise.
+///
+/// # Example
+///
+/// ```
+/// use cas_build_cache::hash::{hash_blob, verify_blob};
+///
+/// let data = b"test data";
+/// let id = hash_blob(data);
+///
+/// assert!(verify_blob(data, &id));
+/// assert!(!verify_blob(b"wrong data", &id));
+/// ```
 pub fn verify_blob(data: &[u8], expected: &CasId) -> bool {
     let actual = hash_blob(data);
     actual == *expected
 }
 
-/// Verify that data and references match a given CasId (for objects)
+/// Verifies that data and references match an expected object hash.
+///
+/// # Arguments
+///
+/// * `data` - The blob data portion to verify
+/// * `references` - The references to verify
+/// * `expected` - The expected CAS ID
+///
+/// # Returns
+///
+/// `true` if `hash_object(data, references) == expected`, `false` otherwise.
+///
+/// # Example
+///
+/// ```
+/// use cas_build_cache::hash::{hash_blob, hash_object, verify_object};
+///
+/// let ref_id = hash_blob(b"reference");
+/// let data = b"object data";
+/// let id = hash_object(data, &[ref_id.clone()]);
+///
+/// assert!(verify_object(data, &[ref_id.clone()], &id));
+/// assert!(!verify_object(data, &[], &id));  // Wrong references
+/// ```
 pub fn verify_object(data: &[u8], references: &[CasId], expected: &CasId) -> bool {
     let actual = hash_object(data, references);
     actual == *expected

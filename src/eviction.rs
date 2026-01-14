@@ -1,6 +1,43 @@
-//! Eviction manager for the CAS Build Cache
+//! Eviction manager for the CAS Build Cache.
 //!
-//! Handles automatic cleanup of old cache entries based on configurable policies.
+//! This module provides automatic cleanup of old cache entries based on configurable
+//! policies. The [`EvictionManager`] runs as a background task, periodically checking
+//! cache usage and evicting entries when necessary.
+//!
+//! # Eviction Policies
+//!
+//! Three policies are supported (configured via [`EvictionConfig`]):
+//!
+//! - **LRU (Least Recently Used)**: Evicts entries that haven't been accessed recently
+//!   when the cache exceeds the high water mark. Eviction continues until the cache
+//!   is below the low water mark.
+//!
+//! - **TTL (Time To Live)**: Evicts entries older than a configured age, regardless
+//!   of cache size. Useful for ensuring stale entries don't persist indefinitely.
+//!
+//! - **LRU+TTL**: Combines both policies. First applies TTL-based eviction, then
+//!   LRU if the cache is still above the low water mark.
+//!
+//! # Eviction Order
+//!
+//! When evicting by LRU, the manager evicts KV (action cache) entries first, then
+//! CAS entries. This is because action cache entries reference CAS entries, so
+//! evicting them first allows the referenced CAS entries to become unreferenced
+//! and eligible for future eviction.
+//!
+//! # Example
+//!
+//! ```ignore
+//! use std::sync::Arc;
+//! use cas_build_cache::eviction::EvictionManager;
+//!
+//! let manager = Arc::new(EvictionManager::new(cas_store, kv_store, config));
+//! let handle = manager.clone().start();
+//!
+//! // Later, to stop the manager:
+//! manager.stop().await;
+//! handle.await.unwrap();
+//! ```
 
 use crate::config::{EvictionConfig, EvictionPolicy};
 use crate::error::Result;
@@ -10,32 +47,74 @@ use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 
-/// Statistics from an eviction cycle
+/// Statistics from an eviction cycle.
+///
+/// Returned by [`EvictionManager::run_eviction_cycle`] and related methods
+/// to report the results of an eviction operation. Contains counts and sizes
+/// for both KV and CAS stores.
+///
+/// # Example
+///
+/// ```ignore
+/// let stats = manager.run_eviction_cycle().await?;
+/// println!("Freed {} bytes from {} entries",
+///     stats.kv_bytes_freed + stats.cas_bytes_freed,
+///     stats.kv_entries_evicted + stats.cas_entries_evicted
+/// );
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct EvictionStats {
-    /// Number of KV entries evicted
+    /// Number of KV (action cache) entries evicted.
     pub kv_entries_evicted: usize,
-    /// Number of CAS entries evicted
+    /// Number of CAS (content-addressable storage) entries evicted.
     pub cas_entries_evicted: usize,
-    /// Bytes freed from KV store
+    /// Bytes freed from the KV store.
     pub kv_bytes_freed: u64,
-    /// Bytes freed from CAS store
+    /// Bytes freed from the CAS store.
     pub cas_bytes_freed: u64,
-    /// Duration of the eviction cycle in milliseconds
+    /// Duration of the eviction cycle in milliseconds.
     pub duration_ms: u64,
 }
 
-/// Eviction manager that runs periodic cleanup
+/// Manages automatic eviction of cache entries based on configurable policies.
+///
+/// The `EvictionManager` monitors cache storage usage and removes old entries
+/// when the cache exceeds configured size limits. It can run as a background
+/// task with periodic checks, or be triggered manually for immediate eviction.
+///
+/// # Background Operation
+///
+/// Call [`start`](Self::start) to spawn a background task that periodically
+/// checks cache size and runs eviction cycles. The check interval is configured
+/// via [`EvictionConfig::check_interval_seconds`](crate::config::EvictionConfig::check_interval_seconds).
+///
+/// # Manual Operation
+///
+/// For more control, use the manual eviction methods:
+/// - [`run_eviction_cycle`](Self::run_eviction_cycle) - Run one eviction cycle based on policy
+/// - [`evict_by_tag`](Self::evict_by_tag) - Remove all entries with a specific tag
+/// - [`evict_to_size`](Self::evict_to_size) - Force eviction to reach a target size
+///
+/// # Thread Safety
+///
+/// `EvictionManager` is designed to be wrapped in `Arc` for sharing across threads.
+/// All public methods take `&self` and use internal synchronization.
 pub struct EvictionManager {
     cas_store: Arc<dyn CasStore>,
     kv_store: Arc<dyn KvStore>,
     config: EvictionConfig,
-    /// Whether the eviction manager is running
+    /// Whether the eviction manager is running.
     running: Arc<RwLock<bool>>,
 }
 
 impl EvictionManager {
-    /// Create a new eviction manager
+    /// Creates a new eviction manager.
+    ///
+    /// # Arguments
+    ///
+    /// * `cas_store` - The CAS storage backend to manage
+    /// * `kv_store` - The KV storage backend to manage
+    /// * `config` - Eviction policy configuration
     pub fn new(cas_store: Arc<dyn CasStore>, kv_store: Arc<dyn KvStore>, config: EvictionConfig) -> Self {
         Self {
             cas_store,
@@ -45,7 +124,27 @@ impl EvictionManager {
         }
     }
 
-    /// Start the background eviction task
+    /// Starts the background eviction task.
+    ///
+    /// Spawns a tokio task that periodically checks cache size and runs eviction
+    /// cycles according to the configured policy. The task continues until
+    /// [`stop`](Self::stop) is called.
+    ///
+    /// # Returns
+    ///
+    /// A `JoinHandle` that can be awaited to wait for the task to complete.
+    /// The task will complete after `stop()` is called and the current cycle finishes.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let manager = Arc::new(EvictionManager::new(cas_store, kv_store, config));
+    /// let handle = manager.clone().start();
+    ///
+    /// // ... later ...
+    /// manager.stop().await;
+    /// handle.await.unwrap();
+    /// ```
     pub fn start(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         let manager = self.clone();
 
@@ -92,13 +191,29 @@ impl EvictionManager {
         })
     }
 
-    /// Stop the eviction manager
+    /// Stops the background eviction task.
+    ///
+    /// Signals the background task to stop after the current eviction cycle completes.
+    /// This method returns immediately; await the `JoinHandle` returned by [`start`](Self::start)
+    /// to wait for the task to actually finish.
     pub async fn stop(&self) {
         let mut running = self.running.write().await;
         *running = false;
     }
 
-    /// Run a single eviction cycle
+    /// Runs a single eviction cycle based on the configured policy.
+    ///
+    /// This method checks the current cache size and runs eviction if the cache
+    /// exceeds the high water mark. The specific eviction behavior depends on
+    /// the configured policy (LRU, TTL, or LRU+TTL).
+    ///
+    /// # Returns
+    ///
+    /// Statistics about what was evicted during this cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage operations fail during eviction.
     pub async fn run_eviction_cycle(&self) -> Result<EvictionStats> {
         let start = std::time::Instant::now();
         let mut stats = EvictionStats::default();
@@ -261,7 +376,26 @@ impl EvictionManager {
         Ok(stats)
     }
 
-    /// Manually trigger eviction by tag (e.g., for a specific project)
+    /// Evicts all entries with the specified tag.
+    ///
+    /// Useful for clearing all cached data for a specific project or user
+    /// without affecting other cached content.
+    ///
+    /// # Arguments
+    ///
+    /// * `tag` - The tag identifying entries to evict (e.g., project name)
+    ///
+    /// # Returns
+    ///
+    /// Statistics about what was evicted.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Clear cache for a specific project
+    /// let stats = manager.evict_by_tag("my-project").await?;
+    /// println!("Cleared {} entries", stats.kv_entries_evicted + stats.cas_entries_evicted);
+    /// ```
     pub async fn evict_by_tag(&self, tag: &str) -> Result<EvictionStats> {
         let mut stats = EvictionStats::default();
 
@@ -281,7 +415,19 @@ impl EvictionManager {
         Ok(stats)
     }
 
-    /// Force eviction to reduce cache to a specific size
+    /// Forces eviction to reduce cache to a specific size.
+    ///
+    /// Uses LRU eviction to remove entries until the total cache size is at or
+    /// below the target. If the cache is already smaller than the target, no
+    /// eviction is performed.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_size` - The target total cache size in bytes
+    ///
+    /// # Returns
+    ///
+    /// Statistics about what was evicted.
     pub async fn evict_to_size(&self, target_size: u64) -> Result<EvictionStats> {
         let current_size = self.cas_store.total_size().await? + self.kv_store.total_size().await?;
         if current_size <= target_size {
@@ -290,7 +436,14 @@ impl EvictionManager {
         self.evict_by_lru(current_size, target_size).await
     }
 
-    /// Get current cache statistics
+    /// Gets current cache statistics.
+    ///
+    /// Returns a snapshot of the current cache state including sizes, counts,
+    /// and usage percentage.
+    ///
+    /// # Returns
+    ///
+    /// A [`CacheStats`] struct with current statistics.
     pub async fn get_stats(&self) -> Result<CacheStats> {
         let cas_size = self.cas_store.total_size().await?;
         let cas_count = self.cas_store.count().await?;
@@ -311,24 +464,39 @@ impl EvictionManager {
     }
 }
 
-/// Current cache statistics
+/// Current cache statistics.
+///
+/// A snapshot of cache state returned by [`EvictionManager::get_stats`].
+/// Provides detailed breakdowns of storage usage for both the CAS and KV stores,
+/// as well as aggregate totals and usage percentage.
+///
+/// # Example
+///
+/// ```ignore
+/// let stats = manager.get_stats().await?;
+/// if stats.usage_percent > 90.0 {
+///     println!("Cache nearly full: {:.1}% used", stats.usage_percent);
+///     println!("  CAS: {} entries, {} bytes", stats.cas_count, stats.cas_size);
+///     println!("  KV:  {} entries, {} bytes", stats.kv_count, stats.kv_size);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct CacheStats {
-    /// Size of CAS store in bytes
+    /// Size of the CAS (content-addressable storage) store in bytes.
     pub cas_size: u64,
-    /// Number of CAS entries
+    /// Number of entries in the CAS store.
     pub cas_count: u64,
-    /// Size of KV store in bytes
+    /// Size of the KV (key-value/action cache) store in bytes.
     pub kv_size: u64,
-    /// Number of KV entries
+    /// Number of entries in the KV store.
     pub kv_count: u64,
-    /// Total size in bytes
+    /// Total size of both stores combined in bytes.
     pub total_size: u64,
-    /// Total number of entries
+    /// Total number of entries in both stores combined.
     pub total_count: u64,
-    /// Maximum configured size in bytes
+    /// Maximum configured cache size in bytes.
     pub max_size: u64,
-    /// Usage percentage
+    /// Current usage as a percentage of max_size (0.0 to 100.0+).
     pub usage_percent: f64,
 }
 

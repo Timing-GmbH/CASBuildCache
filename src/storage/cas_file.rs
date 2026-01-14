@@ -1,8 +1,11 @@
-//! File-based CAS storage backend
+//! File-based CAS storage backend.
 //!
 //! Stores CAS entries as files in a multi-level directory structure:
+//!
+//! ```text
 //! cas/<prefix1>/<prefix2>/<full_hash>.blob  (for blobs)
 //! cas/<prefix1>/<prefix2>/<full_hash>.obj   (for objects)
+//! ```
 //!
 //! Object files include a header with references followed by the blob data.
 
