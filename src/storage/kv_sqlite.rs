@@ -3,14 +3,47 @@
 //! Used for the action cache (mapping action fingerprints to outputs).
 
 use crate::error::{Error, Result};
-use crate::storage::{KvEntryMetadata, KvStore, KvValue, PutResult};
+use crate::storage::{now_timestamp, KvEntryMetadata, KvStore, KvValue, PutResult};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension};
 use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
+
+/// Raw row data extracted from KV entries table.
+/// Fields: (key, size, created_at, last_accessed, tag)
+type KvRawRow = (Vec<u8>, u64, i64, i64, Option<String>);
+
+/// Extract a KV row from a rusqlite Row.
+/// Expects columns: key, size, created_at, last_accessed, tag
+fn extract_kv_row(row: &Row) -> rusqlite::Result<KvRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get::<_, i64>(1)? as u64,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+/// Convert raw row data to KvEntryMetadata.
+fn raw_row_to_kv_metadata(raw: KvRawRow) -> KvEntryMetadata {
+    let (key, size, created_at, last_accessed, tag) = raw;
+    KvEntryMetadata {
+        key,
+        size,
+        created_at,
+        last_accessed,
+        tag,
+    }
+}
+
+/// Convert a vector of raw rows to KvEntryMetadata.
+fn raw_rows_to_kv_metadata(rows: Vec<KvRawRow>) -> Vec<KvEntryMetadata> {
+    rows.into_iter().map(raw_row_to_kv_metadata).collect()
+}
 
 /// SQLite-based Key-Value store
 pub struct SqliteKvStore {
@@ -160,10 +193,9 @@ impl KvStore for SqliteKvStore {
 
             if let Some(data) = result {
                 // Update last accessed time
-                let now = chrono::Utc::now().timestamp();
                 let _ = db.execute(
                     "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
-                    params![now, &key_owned],
+                    params![now_timestamp(), &key_owned],
                 );
 
                 return Ok(Some(Self::deserialize_value(&data)?));
@@ -186,7 +218,7 @@ impl KvStore for SqliteKvStore {
 
         spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
+            let now = now_timestamp();
 
             // Check if entry already exists
             let existing: Option<Vec<u8>> = db
@@ -269,28 +301,11 @@ impl KvStore for SqliteKvStore {
                 .query_row(
                     "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE key = ?",
                     params![&key_owned],
-                    |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, i64>(1)? as u64,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                        ))
-                    },
+                    extract_kv_row,
                 )
                 .optional()?;
 
-            match result {
-                Some((key, size, created_at, last_accessed, tag)) => Ok(Some(KvEntryMetadata {
-                    key,
-                    size,
-                    created_at,
-                    last_accessed,
-                    tag,
-                })),
-                None => Ok(None),
-            }
+            Ok(result.map(raw_row_to_kv_metadata))
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))?
@@ -304,51 +319,36 @@ impl KvStore for SqliteKvStore {
     ) -> Result<Vec<KvEntryMetadata>> {
         let db = self.db.clone();
         let tag_owned = tag.map(|t| t.to_string());
+        let limit_i64 = limit as i64;
+        let offset_i64 = offset as i64;
 
         let raw_entries = spawn_blocking(move || {
             let db = db.lock();
-
-            let query = if tag_owned.is_some() {
-                "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-            } else {
-                "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
-            };
-
-            let mut stmt = db.prepare(query)?;
-
-            let mut rows = if let Some(ref t) = tag_owned {
-                stmt.query(params![t, limit as i64, offset as i64])?
-            } else {
-                stmt.query(params![limit as i64, offset as i64])?
-            };
-
             let mut entries = Vec::new();
-            while let Some(row) = rows.next()? {
-                entries.push((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ));
+
+            if let Some(ref t) = tag_owned {
+                let mut stmt = db.prepare(
+                    "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?",
+                )?;
+                let mut rows = stmt.query(params![t, limit_i64, offset_i64])?;
+                while let Some(row) = rows.next()? {
+                    entries.push(extract_kv_row(row)?);
+                }
+            } else {
+                let mut stmt = db.prepare(
+                    "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed DESC LIMIT ? OFFSET ?",
+                )?;
+                let mut rows = stmt.query(params![limit_i64, offset_i64])?;
+                while let Some(row) = rows.next()? {
+                    entries.push(extract_kv_row(row)?);
+                }
             }
             Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut entries = Vec::new();
-        for (key, size, created_at, last_accessed, tag) in raw_entries {
-            entries.push(KvEntryMetadata {
-                key,
-                size,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        Ok(raw_rows_to_kv_metadata(raw_entries))
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<KvEntryMetadata>> {
@@ -360,35 +360,17 @@ impl KvStore for SqliteKvStore {
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries ORDER BY last_accessed ASC LIMIT ?",
             )?;
-
             let mut rows = stmt.query(params![limit as i64])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
-                entries.push((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ));
+                entries.push(extract_kv_row(row)?);
             }
             Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut entries = Vec::new();
-        for (key, size, created_at, last_accessed, tag) in raw_entries {
-            entries.push(KvEntryMetadata {
-                key,
-                size,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        Ok(raw_rows_to_kv_metadata(raw_entries))
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<KvEntryMetadata>> {
@@ -400,35 +382,17 @@ impl KvStore for SqliteKvStore {
             let mut stmt = db.prepare(
                 "SELECT key, size, created_at, last_accessed, tag FROM kv_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
             )?;
-
             let mut rows = stmt.query(params![timestamp])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
-                entries.push((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ));
+                entries.push(extract_kv_row(row)?);
             }
             Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut entries = Vec::new();
-        for (key, size, created_at, last_accessed, tag) in raw_entries {
-            entries.push(KvEntryMetadata {
-                key,
-                size,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        Ok(raw_rows_to_kv_metadata(raw_entries))
     }
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
@@ -479,10 +443,9 @@ impl KvStore for SqliteKvStore {
 
         spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE kv_entries SET last_accessed = ? WHERE key = ?",
-                params![now, &key_owned],
+                params![now_timestamp(), &key_owned],
             )?;
             Ok(())
         })

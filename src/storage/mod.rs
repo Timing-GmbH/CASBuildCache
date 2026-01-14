@@ -13,6 +13,13 @@ use crate::hash::CasId;
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+/// Helper function to get the current Unix timestamp.
+/// Used consistently across all storage backends.
+#[inline]
+pub fn now_timestamp() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
 /// Metadata about a stored CAS entry
 #[derive(Debug, Clone)]
 pub struct CasEntryMetadata {

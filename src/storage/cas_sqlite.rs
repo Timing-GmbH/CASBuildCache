@@ -5,14 +5,37 @@
 
 use crate::error::{Error, Result};
 use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId};
-use crate::storage::{CasEntryMetadata, CasObject, CasStore, PutResult};
+use crate::storage::{now_timestamp, CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension};
 use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
+
+/// Raw row data for SQLite CAS entries from UNION queries.
+/// Fields: (id_bytes, size, is_object, created_at, last_accessed, tag, num_references)
+type SqliteCasRawRow = (Vec<u8>, u64, bool, i64, i64, Option<String>, usize);
+
+/// Convert raw row data to CasEntryMetadata.
+fn raw_row_to_cas_metadata(raw: SqliteCasRawRow) -> Result<CasEntryMetadata> {
+    let (id_bytes, size, is_object, created_at, last_accessed, tag, num_references) = raw;
+    Ok(CasEntryMetadata {
+        id: CasId::from_bytes(&id_bytes)?,
+        size,
+        is_object,
+        num_references,
+        created_at,
+        last_accessed,
+        tag,
+    })
+}
+
+/// Convert a vector of raw rows to CasEntryMetadata.
+fn raw_rows_to_cas_metadata(rows: Vec<SqliteCasRawRow>) -> Result<Vec<CasEntryMetadata>> {
+    rows.into_iter().map(raw_row_to_cas_metadata).collect()
+}
 
 /// SQLite-based CAS storage
 pub struct SqliteCasStore {
@@ -115,7 +138,7 @@ impl CasStore for SqliteCasStore {
 
         let result = spawn_blocking(move || -> Result<PutResult> {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
+            let now = now_timestamp();
 
             // Check if already exists
             let existing: Option<i64> = db
@@ -176,17 +199,13 @@ impl CasStore for SqliteCasStore {
 
             if let Some(data) = result {
                 if verify_on_read && !verify_blob(&data, &id_clone) {
-                    db.execute(
-                        "DELETE FROM cas_blobs WHERE id = ?",
-                        params![&id_bytes],
-                    )?;
+                    db.execute("DELETE FROM cas_blobs WHERE id = ?", params![&id_bytes])?;
                     return Ok(None);
                 }
 
-                let now = chrono::Utc::now().timestamp();
                 let _ = db.execute(
                     "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",
-                    params![now, &id_bytes],
+                    params![now_timestamp(), &id_bytes],
                 );
 
                 return Ok(Some(data));
@@ -220,12 +239,16 @@ impl CasStore for SqliteCasStore {
         let db = self.db.clone();
         let id_bytes = id.as_bytes().to_vec();
         let data_owned = object.data.clone();
-        let refs_owned: Vec<Vec<u8>> = object.references.iter().map(|r| r.as_bytes().to_vec()).collect();
+        let refs_owned: Vec<Vec<u8>> = object
+            .references
+            .iter()
+            .map(|r| r.as_bytes().to_vec())
+            .collect();
         let tag_owned = tag.map(|t| t.to_string());
 
         let result = spawn_blocking(move || -> Result<PutResult> {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
+            let now = now_timestamp();
 
             // Check if already exists
             let existing: Option<i64> = db
@@ -248,14 +271,7 @@ impl CasStore for SqliteCasStore {
             db.execute(
                 "INSERT INTO cas_objects (id, data, size, created_at, last_accessed, tag)
                  VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    &id_bytes,
-                    &data_owned,
-                    data_owned.len() as i64,
-                    now,
-                    now,
-                    tag_owned
-                ],
+                params![&id_bytes, &data_owned, data_owned.len() as i64, now, now, tag_owned],
             )?;
 
             // Insert references
@@ -307,8 +323,9 @@ impl CasStore for SqliteCasStore {
 
             if let Some(data) = data {
                 // Get references
-                let mut stmt =
-                    db.prepare("SELECT ref_id FROM cas_references WHERE object_id = ? ORDER BY ref_order")?;
+                let mut stmt = db.prepare(
+                    "SELECT ref_id FROM cas_references WHERE object_id = ? ORDER BY ref_order",
+                )?;
                 let mut rows = stmt.query(params![&id_bytes])?;
                 let mut refs = Vec::new();
                 while let Some(row) = rows.next()? {
@@ -319,10 +336,7 @@ impl CasStore for SqliteCasStore {
                 }
 
                 if verify_on_read && !verify_object(&data, &refs, &id_clone) {
-                    db.execute(
-                        "DELETE FROM cas_objects WHERE id = ?",
-                        params![&id_bytes],
-                    )?;
+                    db.execute("DELETE FROM cas_objects WHERE id = ?", params![&id_bytes])?;
                     db.execute(
                         "DELETE FROM cas_references WHERE object_id = ?",
                         params![&id_bytes],
@@ -330,10 +344,9 @@ impl CasStore for SqliteCasStore {
                     return Ok(None);
                 }
 
-                let now = chrono::Utc::now().timestamp();
                 let _ = db.execute(
                     "UPDATE cas_objects SET last_accessed = ? WHERE id = ?",
-                    params![now, &id_bytes],
+                    params![now_timestamp(), &id_bytes],
                 );
 
                 return Ok(Some(CasObject {
@@ -657,20 +670,7 @@ impl CasStore for SqliteCasStore {
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut entries = Vec::new();
-        for (id_bytes, size, is_object, created_at, last_accessed, tag, num_refs) in raw_entries {
-            entries.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object,
-                num_references: num_refs,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        raw_rows_to_cas_metadata(raw_entries)
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<CasEntryMetadata>> {
@@ -718,20 +718,7 @@ impl CasStore for SqliteCasStore {
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut entries = Vec::new();
-        for (id_bytes, size, is_object, created_at, last_accessed, tag, num_refs) in raw_entries {
-            entries.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object,
-                num_references: num_refs,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(entries)
+        raw_rows_to_cas_metadata(raw_entries)
     }
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
@@ -803,7 +790,7 @@ impl CasStore for SqliteCasStore {
 
         spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
+            let now = now_timestamp();
 
             db.execute(
                 "UPDATE cas_blobs SET last_accessed = ? WHERE id = ?",

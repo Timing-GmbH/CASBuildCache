@@ -8,14 +8,51 @@
 
 use crate::error::{Error, Result};
 use crate::hash::{hash_blob, hash_object, verify_blob, verify_object, CasId, CAS_ID_LENGTH};
-use crate::storage::{CasEntryMetadata, CasObject, CasStore, PutResult};
+use crate::storage::{now_timestamp, CasEntryMetadata, CasObject, CasStore, PutResult};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension};
 use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
+
+/// Raw row data extracted from CAS entries table.
+/// Fields: (id_bytes, size, is_object, num_references, created_at, last_accessed, tag)
+type CasRawRow = (Vec<u8>, u64, bool, usize, i64, i64, Option<String>);
+
+/// Extract a CAS row from a rusqlite Row.
+/// Expects columns: id, size, is_object, num_references, created_at, last_accessed, tag
+fn extract_cas_row(row: &Row) -> rusqlite::Result<CasRawRow> {
+    Ok((
+        row.get(0)?,
+        row.get::<_, i64>(1)? as u64,
+        row.get::<_, i32>(2)? != 0,
+        row.get::<_, i64>(3)? as usize,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+/// Convert raw row data to CasEntryMetadata.
+fn raw_row_to_cas_metadata(raw: CasRawRow) -> Result<CasEntryMetadata> {
+    let (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) = raw;
+    Ok(CasEntryMetadata {
+        id: CasId::from_bytes(&id_bytes)?,
+        size,
+        is_object,
+        num_references,
+        created_at,
+        last_accessed,
+        tag,
+    })
+}
+
+/// Convert a vector of raw rows to CasEntryMetadata.
+fn raw_rows_to_cas_metadata(rows: Vec<CasRawRow>) -> Result<Vec<CasEntryMetadata>> {
+    rows.into_iter().map(raw_row_to_cas_metadata).collect()
+}
 
 /// File-based CAS storage with SQLite metadata tracking
 pub struct FileCasStore {
@@ -183,7 +220,7 @@ impl FileCasStore {
         file_path: &Path,
         tag: Option<&str>,
     ) -> Result<PutResult> {
-        let now = chrono::Utc::now().timestamp();
+        let now = now_timestamp();
 
         // Check if entry already exists
         let existing: Option<i64> = db
@@ -295,10 +332,9 @@ impl CasStore for FileCasStore {
         let id_bytes = id.as_bytes().to_vec();
         let _ = spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-                params![now, id_bytes],
+                params![now_timestamp(), id_bytes],
             )
         })
         .await;
@@ -403,10 +439,9 @@ impl CasStore for FileCasStore {
         let id_bytes = id.as_bytes().to_vec();
         let _ = spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-                params![now, id_bytes],
+                params![now_timestamp(), id_bytes],
             )
         })
         .await;
@@ -496,18 +531,7 @@ impl CasStore for FileCasStore {
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE id = ?",
                 params![id_bytes],
-                |row| {
-                    let id_bytes: Vec<u8> = row.get(0)?;
-                    Ok((
-                        id_bytes,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, i32>(2)? != 0,
-                        row.get::<_, i64>(3)? as usize,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
+                extract_cas_row,
             )
             .optional()
         })
@@ -515,17 +539,7 @@ impl CasStore for FileCasStore {
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
         match result {
-            Some((id_bytes, size, is_object, num_references, created_at, last_accessed, tag)) => {
-                Ok(Some(CasEntryMetadata {
-                    id: CasId::from_bytes(&id_bytes)?,
-                    size,
-                    is_object,
-                    num_references,
-                    created_at,
-                    last_accessed,
-                    tag,
-                }))
-            }
+            Some(raw) => Ok(Some(raw_row_to_cas_metadata(raw)?)),
             None => Ok(None),
         }
     }
@@ -538,46 +552,30 @@ impl CasStore for FileCasStore {
     ) -> Result<Vec<CasEntryMetadata>> {
         let db = self.metadata_db.clone();
         let tag_owned = tag.map(|t| t.to_string());
+        let limit_i64 = limit as i64;
+        let offset_i64 = offset as i64;
 
         let entries = spawn_blocking(move || {
             let db = db.lock();
             let mut entries = Vec::new();
 
-            if let Some(t) = tag_owned.as_deref() {
+            if let Some(ref t) = tag_owned {
                 let mut stmt = db.prepare(
                     "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
-                     FROM cas_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
+                     FROM cas_entries WHERE tag = ? ORDER BY last_accessed DESC LIMIT ? OFFSET ?",
                 )?;
-                let mut rows = stmt.query(params![t, limit as i64, offset as i64])?;
+                let mut rows = stmt.query(params![t, limit_i64, offset_i64])?;
                 while let Some(row) = rows.next()? {
-                    let id_bytes: Vec<u8> = row.get(0)?;
-                    entries.push((
-                        id_bytes,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, i32>(2)? != 0,
-                        row.get::<_, i64>(3)? as usize,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ));
+                    entries.push(extract_cas_row(row)?);
                 }
             } else {
                 let mut stmt = db.prepare(
                     "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
-                     FROM cas_entries ORDER BY last_accessed DESC LIMIT ? OFFSET ?"
+                     FROM cas_entries ORDER BY last_accessed DESC LIMIT ? OFFSET ?",
                 )?;
-                let mut rows = stmt.query(params![limit as i64, offset as i64])?;
+                let mut rows = stmt.query(params![limit_i64, offset_i64])?;
                 while let Some(row) = rows.next()? {
-                    let id_bytes: Vec<u8> = row.get(0)?;
-                    entries.push((
-                        id_bytes,
-                        row.get::<_, i64>(1)? as u64,
-                        row.get::<_, i32>(2)? != 0,
-                        row.get::<_, i64>(3)? as usize,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ));
+                    entries.push(extract_cas_row(row)?);
                 }
             }
             Ok::<_, Error>(entries)
@@ -585,20 +583,7 @@ impl CasStore for FileCasStore {
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut result = Vec::new();
-        for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
-            result.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object,
-                num_references,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(result)
+        raw_rows_to_cas_metadata(entries)
     }
 
     async fn get_lru_entries(&self, limit: usize) -> Result<Vec<CasEntryMetadata>> {
@@ -613,36 +598,14 @@ impl CasStore for FileCasStore {
             let mut rows = stmt.query(params![limit as i64])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
-                let id_bytes: Vec<u8> = row.get(0)?;
-                entries.push((
-                    id_bytes,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i32>(2)? != 0,
-                    row.get::<_, i64>(3)? as usize,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ));
+                entries.push(extract_cas_row(row)?);
             }
             Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut result = Vec::new();
-        for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
-            result.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object,
-                num_references,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(result)
+        raw_rows_to_cas_metadata(entries)
     }
 
     async fn get_entries_older_than(&self, timestamp: i64) -> Result<Vec<CasEntryMetadata>> {
@@ -654,40 +617,17 @@ impl CasStore for FileCasStore {
                 "SELECT id, size, is_object, num_references, created_at, last_accessed, tag
                  FROM cas_entries WHERE last_accessed < ? ORDER BY last_accessed ASC",
             )?;
-
             let mut rows = stmt.query(params![timestamp])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
-                let id_bytes: Vec<u8> = row.get(0)?;
-                entries.push((
-                    id_bytes,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i32>(2)? != 0,
-                    row.get::<_, i64>(3)? as usize,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ));
+                entries.push(extract_cas_row(row)?);
             }
             Ok::<_, Error>(entries)
         })
         .await
         .map_err(|e| Error::Internal(format!("Task join error: {}", e)))??;
 
-        let mut result = Vec::new();
-        for (id_bytes, size, is_object, num_references, created_at, last_accessed, tag) in entries {
-            result.push(CasEntryMetadata {
-                id: CasId::from_bytes(&id_bytes)?,
-                size,
-                is_object,
-                num_references,
-                created_at,
-                last_accessed,
-                tag,
-            });
-        }
-
-        Ok(result)
+        raw_rows_to_cas_metadata(entries)
     }
 
     async fn delete_by_tag(&self, tag: &str) -> Result<usize> {
@@ -757,10 +697,9 @@ impl CasStore for FileCasStore {
         let id_bytes = id.as_bytes().to_vec();
         spawn_blocking(move || {
             let db = db.lock();
-            let now = chrono::Utc::now().timestamp();
             db.execute(
                 "UPDATE cas_entries SET last_accessed = ? WHERE id = ?",
-                params![now, id_bytes],
+                params![now_timestamp(), id_bytes],
             )
         })
         .await
