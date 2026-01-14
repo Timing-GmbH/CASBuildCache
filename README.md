@@ -1,5 +1,7 @@
 # CAS Build Cache
 
+> **⚠️ Disclaimer:** This project is entirely AI-generated, has not been reviewed by humans, and is not actively maintained. It seems to work, but has not been thoroughly tested. Use at your own risk.
+
 A high-performance LLVM Content-Addressable Storage cache server compatible with Xcode 26's compilation cache system.
 
 ## Features
